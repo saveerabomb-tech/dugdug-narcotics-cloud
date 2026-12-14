@@ -240,7 +240,7 @@ def fetch_rss_candidates(target_dt: datetime, when_days: int = 2):
 
 
 # ==============================================================================
-# 3. LAYER 2 — GEMINI 2.5 FLASH + GOOGLE SEARCH GROUNDING VERIFICATION
+# 3. LAYER 2 — GEMINI 3.5 FLASH + GOOGLE SEARCH GROUNDING VERIFICATION
 # ==============================================================================
 def resolve_direct_url(url: str) -> str:
     if not url or "vertexaisearch.cloud.google.com" not in url:
