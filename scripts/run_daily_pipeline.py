@@ -1,0 +1,777 @@
+#!/usr/bin/env python3
+"""
+DugDug Center — Automated Cloud Global Narcotics Intelligence Pipeline (GitHub Actions)
+Runs daily at 08:00 ICT (01:00 UTC) without needing any local PC turned on.
+
+Architecture:
+  0. Sync master files from Google Drive (auto-backfills any missed days chronologically)
+  1A. Layer 1: 23-Feed, 8-Language Google News RSS Sweeper (Executive Tier — Live On-the-Spot Only)
+  1B. Layer 2: Gemini 2.5 Flash + Google Search Grounding (verify facts, resolve Direct URLs, deduplicate)
+  2. Update Master Excel (.xlsx) with 11 standard Thai columns + clickable hyperlinks
+  3. Render 1920x1080 Dark Tactical GIS World Map JPEG (Natural Earth landmass + glowing arcs)
+  4. Update Dashboard HTML + LINE Bot JSON DB (narcotics_db.json & map_urls.json) & upload all back to Google Drive
+  5. Broadcast Map JPEG + Dark Tactical Flex Card (zero Link Previews) to LINE OA DugDug Center
+"""
+
+import io
+import json
+import math
+import os
+import re
+import sys
+import urllib.parse
+from datetime import datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
+from pathlib import Path
+
+import feedparser
+import requests
+from google import genai
+from google.genai import types
+from google.oauth2 import service_account
+from googleapiclient.discovery import build
+from googleapiclient.http import MediaFileUpload, MediaIoBaseDownload
+from openpyxl import load_workbook
+from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+from PIL import Image, ImageDraw, ImageFont
+
+ICT = timezone(timedelta(hours=7))
+WORK_DIR = Path("workdir")
+WORK_DIR.mkdir(exist_ok=True)
+
+XLSX_NAME = "ตารางบันทึกข้อมูลยาเสพติด.xlsx"
+DASH_NAME = "Narcotics_Dashboard_Prototype.html"
+DB_JSON_NAME = "narcotics_db.json"
+MAP_URLS_NAME = "map_urls.json"
+
+# ==============================================================================
+# 1. GOOGLE DRIVE CLIENT
+# ==============================================================================
+def get_drive_service():
+    raw_sa = os.environ.get("GOOGLE_SERVICE_ACCOUNT_JSON", "").strip()
+    if not raw_sa:
+        raise RuntimeError("Missing GOOGLE_SERVICE_ACCOUNT_JSON secret")
+    info = json.loads(raw_sa)
+    creds = service_account.Credentials.from_service_account_info(
+        info, scopes=["https://www.googleapis.com/auth/drive"]
+    )
+    return build("drive", "v3", credentials=creds, cache_discovery=False)
+
+
+def drive_find_file(service, folder_id: str, filename: str):
+    q = f"'{folder_id}' in parents and name = '{filename}' and trashed = false"
+    res = service.files().list(q=q, fields="files(id, name, modifiedTime)", pageSize=5).execute()
+    files = res.get("files", [])
+    return files[0] if files else None
+
+
+def drive_download(service, folder_id: str, filename: str, dest: Path) -> bool:
+    f = drive_find_file(service, folder_id, filename)
+    if not f:
+        return False
+    req = service.files().get_media(fileId=f["id"])
+    with io.FileIO(dest, "wb") as fh:
+        downloader = MediaIoBaseDownload(fh, req)
+        done = False
+        while not done:
+            _, done = downloader.next_chunk()
+    print(f"[DRIVE] Downloaded {filename} ({dest.stat().st_size:,} bytes)")
+    return True
+
+
+def drive_upload_or_update(service, folder_id: str, local_path: Path, mime_type: str):
+    existing = drive_find_file(service, folder_id, local_path.name)
+    media = MediaFileUpload(str(local_path), mimetype=mime_type, resumable=True)
+    if existing:
+        service.files().update(fileId=existing["id"], media_body=media).execute()
+        print(f"[DRIVE] Updated {local_path.name}")
+    else:
+        meta = {"name": local_path.name, "parents": [folder_id]}
+        service.files().create(body=meta, media_body=media, fields="id").execute()
+        print(f"[DRIVE] Created {local_path.name}")
+
+
+# ==============================================================================
+# 2. LAYER 1 — 23-FEED, 8-LANGUAGE RSS SWEEPER (EXECUTIVE TIER — LIVE ONLY)
+# ==============================================================================
+FEEDS = [
+    ("Airport-Global",    "en-US", "US", "US:en",      "airport (cocaine OR heroin OR methamphetamine OR ketamine OR etomidate) (arrested OR busted OR seized)"),
+    ("Port-Maritime",     "en-US", "US", "US:en",      '(port OR container OR vessel OR speedboat OR navy OR "coast guard") (cocaine OR heroin OR methamphetamine) seized'),
+    ("West-Africa",       "en-US", "US", "US:en",      '(Ghana OR Accra OR Nigeria OR Lagos OR NDLEA OR NACOC OR Senegal OR "Ivory Coast") (cocaine OR heroin OR meth OR ketamine)'),
+    ("South-East-Africa", "en-US", "US", "US:en",      '("South Africa" OR Johannesburg OR Kenya OR Nairobi OR Ethiopia OR Uganda OR Tanzania OR Morocco OR Egypt) (cocaine OR heroin OR meth)'),
+    ("South-Asia",        "en-US", "US", "US:en",      '(Bangladesh OR Dhaka OR "Sri Lanka" OR Katunayake OR India OR Pakistan OR Nepal) (cocaine OR heroin OR meth OR ketamine) (seized OR arrested)'),
+    ("Middle-East",       "en-US", "US", "US:en",      "(Dubai OR UAE OR Saudi OR Qatar OR Oman OR Jordan OR Turkey OR Iran) (cocaine OR heroin OR meth OR captagon) seized"),
+    ("ASEAN-EN",          "en-US", "US", "US:en",      "(Singapore OR Malaysia OR Indonesia OR Philippines OR Vietnam OR Cambodia OR Myanmar) (methamphetamine OR heroin OR ketamine OR cocaine OR etomidate) seized"),
+    ("East-Asia-EN",      "en-US", "US", "US:en",      '("Hong Kong" OR Taiwan OR Japan OR Korea OR China) (cocaine OR methamphetamine OR ketamine OR heroin OR etomidate OR "space oil") seized'),
+    ("Europe-UK-EN",      "en-US", "US", "US:en",      "(UK OR Ireland OR Spain OR Netherlands OR Belgium OR France OR Germany OR Italy OR Europol) (cocaine OR heroin OR ketamine OR meth) seized"),
+    ("North-America-EN",  "en-US", "US", "US:en",      "(USA OR Canada OR CBP OR DEA OR RCMP OR CBSA) (cocaine OR heroin OR methamphetamine OR ketamine) seized"),
+    ("Oceania-EN",        "en-US", "US", "US:en",      '(Australia OR "New Zealand" OR AFP OR ABF OR Fiji) (cocaine OR methamphetamine OR heroin OR ketamine) seized'),
+    ("Etomidate-Global",  "en-US", "US", "US:en",      '(etomidate OR "K-pods" OR "space oil" OR "zombie vape") (seized OR arrested OR raid)'),
+    ("Spanish-LatAm",     "es-419","CO", "CO:es-419",  "(incautan OR decomisan OR incautados) (cocaína OR metanfetamina OR heroína OR ketamina)"),
+    ("Spanish-Spain",     "es",    "ES", "ES:es",      "(incautan OR intervenidos OR decomisan) (cocaína OR heroína OR metanfetamina OR ketamina) (policía OR guardia OR aduanas)"),
+    ("French-Global",     "fr",    "FR", "FR:fr",      "(saisie OR saisis OR interpellé) (cocaïne OR héroïne OR méthamphétamine OR kétamine) (douanes OR police OR marine)"),
+    ("Portuguese-BR",     "pt-BR", "BR", "BR:pt-419",  "(apreende OR apreendida OR apreensão) (cocaína OR heroína OR metanfetamina OR cetamina)"),
+    ("Portuguese-PT",     "pt-PT", "PT", "PT:pt-150",  "(apreensão OR detido) (cocaína OR heroína) (PJ OR aeroporto OR porto)"),
+    ("Chinese-HK-TW",     "zh-HK", "HK", "HK:zh-Hant", "(檢獲 OR 查獲 OR 破獲) (可卡因 OR 海洛因 OR 冰毒 OR 氯胺酮 OR 依托咪酯 OR 太空油)"),
+    ("Chinese-CN",        "zh-CN", "CN", "CN:zh-Hans", "(查获 OR 缴获 OR 破获) (可卡因 OR 海洛因 OR 冰毒 OR 氯胺酮 OR 依托咪酯)"),
+    ("Japanese",          "ja",    "JP", "JP:ja",      "(押収 OR 密輸 OR 逮捕) (覚醒剤 OR コカイン OR ヘロイン OR ケタミン OR エトミデート)"),
+    ("Korean",            "ko",    "KR", "KR:ko",      "(적발 OR 압수 OR 밀수 OR 검거) (필로폰 OR 코카인 OR 헤로인 OR 케타민 OR 에토미데이트)"),
+    ("Thai-Yaba-Ice",     "th",    "TH", "TH:th",      "(จับยาบ้า OR ยึดยาบ้า OR จับไอซ์ OR ยึดไอซ์) (บช.ปส. OR ป.ป.ส. OR ผาเมือง OR ตำรวจ OR ทหาร)"),
+    ("Thai-Other-Air",    "th",    "TH", "TH:th",      "(เคตามีน OR เฮโรอีน OR โคเคน OR เอโทมิเดต OR พอตเค OR พัสดุยาเสพติด OR สนามบินสุวรรณภูมิ)"),
+]
+
+BLACKLIST_RE = re.compile(
+    r"(tennis|kyrgios|football|soccer|olympic|election|presidency|fraud|human trafficking|"
+    r"destruction|for destruction|destroy|destroyed|ทำลายทิ้ง|ทำลายของกลาง|how .* moves|"
+    r"opinion|editorial|sentenced|jailed for|guilty plea|แถลงผลรอบ|2 เดือน|during 2026|"
+    r"in 2026|em 2026|seizures hit|caem \d+%|rise \d+%|สรุปยอด|รอบปี|dismantl|indictment|"
+    r"charged .* roles|after .* probe|months?-long|year-long|multi-month|desmantela|"
+    r"entramado|desbaratada|mayor golpe|probe into|investiga tráfico|após apreensão|"
+    r"ขยายผลเครือข่าย|แถลงผล|สรุปผล)",
+    re.IGNORECASE,
+)
+SEIZE_RE = re.compile(
+    r"(seiz|bust|arrest|intercept|catch|caught|nab|raid|incaut|decomis|interven|saisi|"
+    r"interpell|apreend|apreens|detid|檢獲|查獲|破獲|查获|缴获|押収|密輸|逮捕|"
+    r"적발|압수|검거|จับ|ยึด|รวบ|ทลาย|สกัด)",
+    re.IGNORECASE,
+)
+DRUG_RE = re.compile(
+    r"(cocain|coca[ií]n|heroin|hero[ií]n|héroïn|meth|metanfet|méthamph|ketamin|cetamin|"
+    r"kétamin|etomidat|k-?pod|space oil|可卡因|海洛因|冰毒|氯胺酮|依托咪酯|太空油|"
+    r"覚醒剤|コカイン|ヘロイン|ケタミン|필로폰|코카인|헤로인|케타민|"
+    r"ยาบ้า|ไอซ์|เคตามีน|เฮโรอีน|โคเคน|เอโทมิเดต|พอตเค)",
+    re.IGNORECASE,
+)
+CANNABIS_RE = re.compile(
+    r"(cannabis|marijuana|marihuana|maconha|hashish|\bhash\b|hach[ií]s|haxixe|can[aá]bis|ganja|charas|weed|กัญชา|大麻|대마)",
+    re.IGNORECASE,
+)
+ETOM_RE = re.compile(r"(etomidat|k-?pod|space oil|依托咪酯|太空油|พอตเค|เอโทมิเดต)", re.IGNORECASE)
+AIRPORT_PORT_RE = re.compile(
+    r"(airport|aeroporto|aeropuerto|aéroport|port|puerto|porto|container|vessel|speedboat|"
+    r"navy|coast guard|guardacostas|maritime|caribbean|atlantic|pacific|parcel|mail|postal|空港|税関|공항)",
+    re.IGNORECASE,
+)
+AIR_SIG_RE = re.compile(
+    r"(\b[1-9]\d*(?:[.,]\d+)?\s*(kg|kilo|kilos|kilogram|ton|tons|tonne|tonnes|tonelada|toneladas|lb|lbs|キロ|公斤)\b|"
+    r"una tonelada|dos toneladas|tres toneladas|million|millones|crore|lakh|억원|億円|萬|"
+    r"\$[5-9]\d,\d{3}|\$\d{3,},|EUR [5-9]\d\d,000|1,?\d{3}\s*(錠|pills|เม็ด))",
+    re.IGNORECASE,
+)
+FOREIGN_EXEC_RE = re.compile(
+    r"(\b([1-9]\d{2,}(?:[.,]\d+)?|\d{1,3}[.,]\d{3})\s*(kg|kilo|kilos|kilogram|lb|lbs|キロ|公斤)\b|"
+    r"\b[1-9]\d*(?:[.,]\d+)?\s*(ton|tons|tonne|tonnes|tonelada|toneladas)\b|"
+    r"media tonelada|una tonelada|dos toneladas|tres toneladas|million|millones|crore|억원|億円|"
+    r"clandestine|meth lab|drug lab|laboratorio)",
+    re.IGNORECASE,
+)
+
+
+def fetch_rss_candidates(target_dt: datetime, when_days: int = 2):
+    cutoff_end = datetime(target_dt.year, target_dt.month, target_dt.day, 8, 0, 0, tzinfo=ICT)
+    cutoff_start = cutoff_end - timedelta(days=1) + timedelta(minutes=1)
+    when_tag = f"when:{when_days}d"
+
+    candidates = []
+    seen_norm = set()
+
+    for feed_id, hl, gl, ceid, query in FEEDS:
+        q_enc = urllib.parse.quote(f"{query} {when_tag}")
+        url = f"https://news.google.com/rss/search?q={q_enc}&hl={hl}&gl={gl}&ceid={ceid}"
+        try:
+            resp = requests.get(url, timeout=12, headers={"User-Agent": "Mozilla/5.0"})
+            if resp.status_code != 200:
+                continue
+            parsed = feedparser.parse(resp.text)
+            for entry in parsed.entries:
+                pub_raw = entry.get("published", "")
+                if not pub_raw:
+                    continue
+                try:
+                    pub_dt = parsedate_to_datetime(pub_raw).astimezone(ICT)
+                except Exception:
+                    continue
+                if pub_dt < cutoff_start or pub_dt > cutoff_end:
+                    continue
+
+                raw_title = (entry.get("title") or "").strip()
+                clean_title = re.sub(r"\s+-\s+[^-]+$", "", raw_title)
+
+                if not SEIZE_RE.search(clean_title):
+                    continue
+                if not DRUG_RE.search(clean_title):
+                    continue
+                if BLACKLIST_RE.search(clean_title):
+                    continue
+                if CANNABIS_RE.search(clean_title) and not DRUG_RE.search(clean_title):
+                    continue
+
+                is_thai = feed_id.startswith("Thai-") or bool(
+                    re.search(r"(Thailand|Bangkok|Chiang Mai|Chiang Rai|Phuket|ไทย)", clean_title, re.IGNORECASE)
+                )
+                is_etom = bool(ETOM_RE.search(clean_title))
+                is_airport_sig = bool(AIRPORT_PORT_RE.search(clean_title) and AIR_SIG_RE.search(clean_title))
+                is_foreign_exec = bool(FOREIGN_EXEC_RE.search(clean_title))
+
+                if not (is_thai or is_etom or is_airport_sig or is_foreign_exec):
+                    continue
+
+                norm = re.sub(r"[^a-z0-9\u0E00-\u0E7F\u4E00-\u9FFF]", "", clean_title.lower())[:45]
+                if norm in seen_norm:
+                    continue
+                seen_norm.add(norm)
+
+                candidates.append(
+                    {
+                        "feed": feed_id,
+                        "pubICT": pub_dt.strftime("%d-%m-%Y %H:%M"),
+                        "title": clean_title,
+                        "source": entry.get("source", {}).get("title", ""),
+                    }
+                )
+        except Exception as exc:
+            print(f"[RSS WARN] {feed_id}: {exc}")
+
+    print(
+        f"[RSS] {target_dt.strftime('%d-%m-%Y')} window=[{cutoff_start.strftime('%d-%m %H:%M')}..{cutoff_end.strftime('%d-%m %H:%M')} ICT] candidates={len(candidates)}"
+    )
+    return candidates, cutoff_start, cutoff_end
+
+
+# ==============================================================================
+# 3. LAYER 2 — GEMINI 2.5 FLASH + GOOGLE SEARCH GROUNDING VERIFICATION
+# ==============================================================================
+def resolve_direct_url(url: str) -> str:
+    if not url or "vertexaisearch.cloud.google.com" not in url:
+        return url
+    try:
+        r = requests.head(url, allow_redirects=False, timeout=8)
+        loc = r.headers.get("Location")
+        if loc and loc.startswith("http"):
+            return loc
+        r2 = requests.get(url, allow_redirects=True, timeout=10, stream=True)
+        return r2.url
+    except Exception:
+        return url
+
+
+def verify_and_extract_cases(date_str: str, cutoff_label: str, candidates: list, prev_links: set):
+    api_key = os.environ.get("GEMINI_API_KEY", "").strip()
+    if not api_key:
+        raise RuntimeError("Missing GEMINI_API_KEY secret")
+
+    client = genai.Client(api_key=api_key)
+    cand_text = "\n".join(
+        f"- [{c['feed']}] ({c['pubICT']}) {c['title']} ({c['source']})" for c in candidates[:40]
+    )
+
+    prompt = f"""You are a Senior Global Narcotics Intelligence Analyst.
+Target Date (T-0): {date_str}
+24-Hour Rolling Cutoff (ICT): {cutoff_label}
+
+Below are pre-filtered raw RSS candidates from 23 global/8-language feeds inside this 24-hour window:
+{cand_text}
+
+INSTRUCTIONS (STRICT):
+1. Use Google Search to verify each genuine LIVE ON-THE-SPOT seizure/arrest from these candidates (and check if any major Thailand/Global airport/port live seizure in this 24h window was missed).
+2. APPLY EXECUTIVE TIER — LIVE ON-THE-SPOT ONLY RULES:
+   - ONLY 5 target drugs: Heroin, Cocaine, Ketamine, Methamphetamine, Etomidate.
+   - EXCLUDE pure cannabis/hashish stories (KEEP only if co-seized with one of the 5 target drugs).
+   - EXCLUDE multi-month cumulative investigation totals, court verdicts/sentencings, annual/monthly stats, and drug destruction events.
+   - Thailand: keep all notable live busts.
+   - Global Etomidate / K-pods / Space Oil: keep all live busts.
+   - Global Airports / Seaports / Int'l Mail / Navy / Coast Guard: keep >= 1 kg (or >= $50,000 / >= 1,000 pills).
+   - Foreign Domestic (non-Thailand, non-border): keep ONLY >= 100 kg (or >= 1 tonne / >= $1M / Clandestine Lab).
+   - Deduplicate cross-language reports of the exact same incident into ONE record.
+3. Return ONLY a valid JSON array (no markdown fences) where each object has:
+   - "drug": one of ["Methamphetamine", "Cocaine", "Heroin", "Ketamine", "Etomidate"]
+   - "drugLabel": Thai + English label, e.g. "Cocaine (โคเคน)" or "Methamphetamine (ยาบ้า)"
+   - "amount": concise Thai quantity string, e.g. "1,500 กิโลกรัม (1.5 ตัน)"
+   - "kg": numeric kg estimate (float, 0 if unknown)
+   - "pods": numeric etomidate pods count (int, 0 if none)
+   - "arrests": integer count of arrested suspects (0 if unknown)
+   - "unit": Thai unit ("กิโลกรัม", "เม็ด", "กรัม", "หัวพอต", "หลายรายการ")
+   - "origin": Thai + English origin place
+   - "dest": Thai + English destination / seizure location
+   - "transportCat": one of ["Air", "Maritime", "Land", "Mail"]
+   - "transport": Thai description of concealment/transport mode
+   - "suspect": Thai description of suspects
+   - "agency": arresting agency name
+   - "notes": concise Thai intelligence summary prefixed with "[{date_str} | รอบ {cutoff_label}] "
+   - "link": DIRECT article URL (https://...) — NEVER vertexaisearch redirect, NEVER homepage
+   - "oCoord": [lon, lat] float pair for origin
+   - "dCoord": [lon, lat] float pair for destination/seizure
+"""
+
+    resp = client.models.generate_content(
+        model="gemini-2.5-flash",
+        contents=prompt,
+        config=types.GenerateContentConfig(
+            tools=[types.Tool(google_search=types.GoogleSearch())],
+            temperature=0.1,
+        ),
+    )
+
+    raw_text = (resp.text or "").strip()
+    raw_text = re.sub(r"^```(?:json)?\s*", "", raw_text)
+    raw_text = re.sub(r"\s*```$", "", raw_text)
+    m = re.search(r"\[[\s\S]*\]", raw_text)
+    if not m:
+        print("[GEMINI WARN] No JSON array returned")
+        return []
+
+    parsed = json.loads(m.group(0))
+    clean_cases = []
+    seen_links = set(prev_links)
+    for item in parsed:
+        link = resolve_direct_url(str(item.get("link", "")).strip())
+        if not link.startswith("http") or "vertexaisearch.cloud.google.com" in link:
+            continue
+        if link in seen_links:
+            continue
+        seen_links.add(link)
+        item["date"] = date_str
+        item["link"] = link
+        clean_cases.append(item)
+
+    print(f"[GEMINI] Verified {len(clean_cases)} clean live cases for {date_str}")
+    return clean_cases
+
+
+# ==============================================================================
+# 4. UPDATE EXCEL (.xlsx) WITH OPENPYXL
+# ==============================================================================
+def update_excel(xlsx_path: Path, date_str: str, cases: list):
+    wb = load_workbook(xlsx_path)
+    if date_str in wb.sheetnames:
+        del wb[date_str]
+    ws = wb.create_sheet(title=date_str, index=0)
+
+    headers = [
+        "ลำดับ", "ประเภทยา", "ปริมาณยา", "หน่วยวัด", "ต้นทาง", "ปลายทาง",
+        "ประเภทของการลำเลียง", "ชื่อผู้ถูกจับกุม", "หน่วยงานที่จับกุม", "ข้อมูลสำคัญอื่นๆ", "ลิงค์ต้นทาง",
+    ]
+    hdr_fill = PatternFill(start_color="162B4A", end_color="162B4A", fill_type="solid")
+    hdr_font = Font(bold=True, color="FFFFFF", size=11)
+    thin = Side(border_style="thin", color="CBD5E1")
+    border = Border(left=thin, right=thin, top=thin, bottom=thin)
+
+    for col_idx, h in enumerate(headers, start=1):
+        c = ws.cell(row=1, column=col_idx, value=h)
+        c.fill = hdr_fill
+        c.font = hdr_font
+        c.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+        c.border = border
+    ws.row_dimensions[1].height = 28
+
+    for idx, item in enumerate(cases, start=1):
+        r = idx + 1
+        vals = [
+            str(idx),
+            item.get("drugLabel", item.get("drug", "")),
+            item.get("amount", ""),
+            item.get("unit", ""),
+            item.get("origin", ""),
+            item.get("dest", ""),
+            item.get("transport", ""),
+            item.get("suspect", ""),
+            item.get("agency", ""),
+            item.get("notes", ""),
+            item.get("link", ""),
+        ]
+        for col_idx, val in enumerate(vals, start=1):
+            cell = ws.cell(row=r, column=col_idx, value=val)
+            cell.alignment = Alignment(vertical="top", wrap_text=True)
+            cell.border = border
+            if col_idx == 11 and str(val).startswith("http"):
+                cell.hyperlink = str(val)
+                cell.font = Font(color="0563C1", underline="single")
+
+    widths = [8, 26, 28, 14, 30, 32, 32, 28, 30, 52, 42]
+    for col_idx, w in enumerate(widths, start=1):
+        col_letter = ws.cell(row=1, column=col_idx).column_letter
+        ws.column_dimensions[col_letter].width = w
+
+    wb.save(xlsx_path)
+    print(f"[EXCEL] Added sheet {date_str} ({len(cases)} rows)")
+
+
+# ==============================================================================
+# 5. RENDER 1920x1080 DARK TACTICAL GIS WORLD MAP (PILLOW + NATURAL EARTH SVG)
+# ==============================================================================
+def render_world_map(dash_html_path: Path, out_jpg: Path, date_str: str, cutoff_label: str, cases: list):
+    W, H = 1920, 1080
+    img = Image.new("RGB", (W, H), (7, 13, 25))
+    draw = ImageDraw.Draw(img, "RGBA")
+
+    # Tactical grid
+    for x in range(0, W + 1, 96):
+        draw.line([(x, 0), (x, H)], fill=(56, 189, 248, 22), width=1)
+    for y in range(0, H + 1, 90):
+        draw.line([(0, y), (W, y)], fill=(56, 189, 248, 22), width=1)
+
+    scale_x = W / 1000.0
+    scale_y = (H - 80) / 500.0
+    offset_y = 60.0
+
+    # Parse real Natural Earth SVG path from Dashboard HTML
+    html_text = dash_html_path.read_text(encoding="utf-8", errors="ignore")
+    m = re.search(r'id="naturalEarthCountries"\s+d="([^"]+)"', html_text)
+    if m:
+        for poly_str in m.group(1).split("Z"):
+            pts = [
+                (float(x) * scale_x, float(y) * scale_y + offset_y)
+                for x, y in re.findall(r"(-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?)", poly_str)
+            ]
+            if len(pts) >= 3:
+                draw.polygon(pts, fill=(21, 34, 56, 255), outline=(56, 189, 248, 135))
+
+    def project(lon: float, lat: float):
+        px = ((lon + 180.0) / 360.0) * 1000.0 * scale_x
+        py = ((90.0 - lat) / 150.0) * 500.0 * scale_y + offset_y
+        return px, py
+
+    def load_font(size: int, bold: bool = False):
+        candidates = (
+            [
+                "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+                "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+            ]
+            if bold
+            else [
+                "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+                "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+            ]
+        )
+        for fp in candidates:
+            if os.path.exists(fp):
+                return ImageFont.truetype(fp, size)
+        return ImageFont.load_default()
+
+    f_main = load_font(28, bold=True)
+    f_sub = load_font(15, bold=False)
+    f_pin_t = load_font(14, bold=True)
+    f_pin_s = load_font(12, bold=False)
+
+    colors = {
+        "Methamphetamine": (249, 115, 22),
+        "Cocaine": (56, 189, 248),
+        "Heroin": (244, 63, 94),
+        "Ketamine": (168, 85, 247),
+        "Etomidate": (16, 185, 129),
+    }
+
+    # Draw arcs + pins
+    placed_boxes = []
+    for item in cases[:16]:
+        col = colors.get(item.get("drug", "Cocaine"), (56, 189, 248))
+        oc = item.get("oCoord") or [0, 0]
+        dc = item.get("dCoord") or oc
+        p1 = project(float(oc[0]), float(oc[1]))
+        p2 = project(float(dc[0]), float(dc[1]))
+
+        dist = math.hypot(p2[0] - p1[0], p2[1] - p1[1])
+        if dist > 15:
+            mx = (p1[0] + p2[0]) / 2.0
+            my = (p1[1] + p2[1]) / 2.0 - min(130.0, dist * 0.25)
+            curve = []
+            for step in range(25):
+                t = step / 24.0
+                cx = (1 - t) ** 2 * p1[0] + 2 * (1 - t) * t * mx + t ** 2 * p2[0]
+                cy = (1 - t) ** 2 * p1[1] + 2 * (1 - t) * t * my + t ** 2 * p2[1]
+                curve.append((cx, cy))
+            draw.line(curve, fill=(col[0], col[1], col[2], 75), width=6)
+            draw.line(curve, fill=(col[0], col[1], col[2], 235), width=2)
+
+        px, py = p2
+        draw.ellipse([px - 11, py - 11, px + 11, py + 11], fill=(col[0], col[1], col[2], 85))
+        draw.ellipse([px - 5, py - 5, px + 5, py + 5], fill=(col[0], col[1], col[2], 255))
+
+        # ASCII-safe short label for Linux DejaVu font
+        dest_txt = re.sub(r"[^\x20-\x7E]", "", str(item.get("dest", ""))).strip(" ()-,/")
+        if not dest_txt:
+            dest_txt = item.get("agency", "Operation")[:32]
+        amt_txt = re.sub(r"[^\x20-\x7E]", "", str(item.get("amount", ""))).strip()
+        sub_txt = f"{item.get('drug', '')} | {amt_txt}"[:44]
+        title_txt = dest_txt[:38]
+
+        bw = max(len(title_txt) * 8, len(sub_txt) * 7) + 22
+        bh = 44
+        bx, by = int(px) + 18, int(py) - 24
+        # Simple collision avoidance
+        for _ in range(12):
+            bx = max(18, min(W - bw - 18, bx))
+            by = max(116, min(H - bh - 18, by))
+            overlap = any(
+                not (bx + bw < ox or bx > ox + ow or by + bh < oy or by > oy + oh)
+                for ox, oy, ow, oh in placed_boxes
+            )
+            if not overlap:
+                break
+            by += 52
+            if by + bh > H - 20:
+                by = 120
+                bx -= bw + 24
+        placed_boxes.append((bx, by, bw, bh))
+        draw.line([(px, py), (bx + bw / 2, by + bh / 2)], fill=(col[0], col[1], col[2], 160), width=1)
+        draw.rectangle([bx, by, bx + bw, by + bh], fill=(10, 18, 34, 228), outline=(col[0], col[1], col[2], 210), width=1)
+        draw.text((bx + 9, by + 6), title_txt, font=f_pin_t, fill=(255, 255, 255, 255))
+        draw.text((bx + 9, by + 24), sub_txt, font=f_pin_s, fill=(203, 213, 225, 255))
+
+    # Title banner
+    draw.rectangle([28, 22, 960, 102], fill=(7, 13, 25, 225), outline=(56, 189, 248, 190), width=2)
+    draw.text((46, 30), "GLOBAL NARCOTICS INTELLIGENCE MAP", font=f_main, fill=(255, 255, 255, 255))
+    draw.text(
+        (48, 68),
+        f"{date_str}  |  24H CUTOFF (ICT)  |  {len(cases)} VERIFIED LIVE OPERATIONS (CLOUD)",
+        font=f_sub,
+        fill=(125, 211, 252, 255),
+    )
+
+    # Legend
+    draw.rectangle([28, H - 178, 360, H - 24], fill=(7, 13, 25, 225), outline=(56, 189, 248, 190), width=2)
+    draw.text((44, H - 168), "SUBSTANCE CLASSIFICATION", font=f_pin_t, fill=(125, 211, 252, 255))
+    ly = H - 144
+    for label, col in colors.items():
+        draw.ellipse([46, ly + 2, 58, ly + 14], fill=(col[0], col[1], col[2], 255))
+        draw.text((68, ly), label, font=f_pin_s, fill=(255, 255, 255, 255))
+        ly += 22
+
+    img.save(out_jpg, format="JPEG", quality=92)
+    print(f"[MAP] Saved {out_jpg.name} ({out_jpg.stat().st_size:,} bytes)")
+
+
+# ==============================================================================
+# 6. UPDATE DASHBOARD, JSON DB, CATBOX UPLOAD & LINE OA BROADCAST
+# ==============================================================================
+def prepend_dashboard_html(dash_path: Path, date_str: str, cutoff_label: str, cases: list):
+    html = dash_path.read_text(encoding="utf-8")
+    js_lines = [f"      // --- {date_str} (ล่าสุด: {len(cases)} cases | รอบ {cutoff_label}) ---"]
+    for c in cases:
+        js_lines.append("      " + json.dumps(c, ensure_ascii=False) + ",")
+    block = "\n".join(js_lines) + "\n"
+
+    m = re.search(r"const DATA = \[\s*\n", html)
+    if not m:
+        raise RuntimeError("Could not find 'const DATA = [' in Dashboard HTML")
+    new_html = html[: m.end()] + block + html[m.end() :]
+    dash_path.write_text(new_html, encoding="utf-8")
+    print(f"[DASHBOARD] Prepended {len(cases)} cases for {date_str}")
+
+
+def upload_catbox(jpg_path: Path) -> str:
+    try:
+        with open(jpg_path, "rb") as f:
+            r = requests.post(
+                "https://catbox.moe/user/api.php",
+                data={"reqtype": "fileupload"},
+                files={"fileToUpload": (jpg_path.name, f, "image/jpeg")},
+                timeout=30,
+            )
+        if r.status_code == 200 and r.text.strip().startswith("https://files.catbox.moe/"):
+            return r.text.strip()
+    except Exception as exc:
+        print(f"[CATBOX WARN] {exc}")
+    return ""
+
+
+def send_line_broadcast(date_str: str, cutoff_label: str, cases: list, img_url: str):
+    token = os.environ.get("LINE_CHANNEL_ACCESS_TOKEN", "").strip()
+    if not token:
+        print("[LINE] Skipped (missing LINE_CHANNEL_ACCESS_TOKEN)")
+        return
+
+    body_contents = []
+    for i, c in enumerate(cases[:25], start=1):
+        if i > 1:
+            body_contents.append({"type": "separator", "margin": "sm", "color": "#1E293B"})
+        row = {
+            "type": "box",
+            "layout": "horizontal",
+            "spacing": "sm",
+            "margin": "sm",
+            "alignItems": "center",
+            "contents": [
+                {
+                    "type": "box",
+                    "layout": "vertical",
+                    "flex": 4,
+                    "contents": [
+                        {"type": "text", "text": f"{i}. {c.get('dest', '')}", "size": "xs", "weight": "bold", "color": "#F8FAFC", "wrap": True},
+                        {"type": "text", "text": f"{c.get('drugLabel', c.get('drug', ''))} | {c.get('amount', '')}", "size": "xxs", "color": "#94A3B8", "wrap": True, "margin": "xs"},
+                    ],
+                }
+            ],
+        }
+        link = str(c.get("link", ""))
+        if link.startswith("http"):
+            row["contents"].append(
+                {
+                    "type": "box",
+                    "layout": "vertical",
+                    "flex": 0,
+                    "backgroundColor": "#0284C7",
+                    "cornerRadius": "md",
+                    "paddingAll": "6px",
+                    "paddingStart": "10px",
+                    "paddingEnd": "10px",
+                    "action": {"type": "uri", "label": "อ่านข่าว", "uri": link},
+                    "contents": [{"type": "text", "text": "อ่านข่าว ↗", "size": "xxs", "weight": "bold", "color": "#FFFFFF", "align": "center"}],
+                }
+            )
+        body_contents.append(row)
+
+    flex_msg = {
+        "type": "flex",
+        "altText": f"รายงานยาเสพติดประจำวันที่ {date_str} ({len(cases)} คดี)",
+        "contents": {
+            "type": "bubble",
+            "size": "giga",
+            "header": {
+                "type": "box",
+                "layout": "vertical",
+                "backgroundColor": "#0F172A",
+                "paddingAll": "14px",
+                "contents": [
+                    {"type": "text", "text": "DUGDUG CENTER DAILY BRIEFING", "size": "xxs", "weight": "bold", "color": "#38BDF8"},
+                    {"type": "text", "text": f"รายงานยาเสพติดวันที่ {date_str} ({len(cases)} คดี)", "size": "md", "weight": "bold", "color": "#FFFFFF", "margin": "xs", "wrap": True},
+                    {"type": "text", "text": f"รอบตัดยอด: {cutoff_label}", "size": "xxs", "color": "#94A3B8", "margin": "xs", "wrap": True},
+                ],
+            },
+            "body": {
+                "type": "box",
+                "layout": "vertical",
+                "backgroundColor": "#0B1324",
+                "paddingAll": "12px",
+                "spacing": "xs",
+                "contents": body_contents,
+            },
+        },
+        "quickReply": {
+            "items": [
+                {"type": "action", "action": {"type": "message", "label": "⏪ ดูเมื่อวาน", "text": "เมื่อวาน"}},
+                {"type": "action", "action": {"type": "message", "label": "🗂️ ย้อนหลังทั้งหมด", "text": "เลือกวันที่ย้อนหลัง"}},
+                {"type": "action", "action": {"type": "message", "label": "📊 รายงาน ธ.ค.", "text": "รายงาน ธ.ค."}},
+                {"type": "action", "action": {"type": "message", "label": "🇹🇭 สรุปไทย ธ.ค.", "text": "สรุป ไทย ธ.ค."}},
+                {"type": "action", "action": {"type": "message", "label": "🧪 เอโทมิเดต", "text": "สรุป เอโทมิเดต"}},
+                {"type": "action", "action": {"type": "message", "label": "📋 เมนูหลัก", "text": "เมนู"}},
+            ]
+        },
+    }
+
+    messages = []
+    if img_url:
+        messages.append({"type": "image", "originalContentUrl": img_url, "previewImageUrl": img_url})
+    messages.append(flex_msg)
+
+    r = requests.post(
+        "https://api.line.me/v2/bot/message/broadcast",
+        headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json; charset=utf-8"},
+        json={"messages": messages},
+        timeout=20,
+    )
+    r.raise_for_status()
+    print(f"[LINE] Broadcast sent OK ({len(cases)} cases, imgUrl={img_url})")
+
+
+# ==============================================================================
+# MAIN ORCHESTRATOR
+# ==============================================================================
+def main():
+    folder_id = os.environ.get("GDRIVE_FOLDER_ID", "").strip()
+    if not folder_id:
+        raise RuntimeError("Missing GDRIVE_FOLDER_ID secret")
+    dry_run = os.environ.get("DRY_RUN", "false").lower() == "true"
+
+    service = get_drive_service()
+    xlsx_path = WORK_DIR / XLSX_NAME
+    dash_path = WORK_DIR / DASH_NAME
+    db_path = WORK_DIR / DB_JSON_NAME
+    map_urls_path = WORK_DIR / MAP_URLS_NAME
+
+    if not drive_download(service, folder_id, XLSX_NAME, xlsx_path):
+        raise RuntimeError(f"Could not find {XLSX_NAME} in Google Drive folder {folder_id}")
+    drive_download(service, folder_id, DASH_NAME, dash_path)
+    drive_download(service, folder_id, DB_JSON_NAME, db_path)
+    drive_download(service, folder_id, MAP_URLS_NAME, map_urls_path)
+
+    wb = load_workbook(xlsx_path, read_only=True)
+    existing_sheets = set(wb.sheetnames)
+    wb.close()
+
+    # Determine target dates (supports auto-backfill if any day was missed)
+    target_env = os.environ.get("TARGET_DATE", "").strip()
+    now_ict = datetime.now(ICT)
+    end_dt = datetime.strptime(target_env, "%d-%m-%Y").replace(tzinfo=ICT) if target_env else now_ict
+
+    # Find latest daily sheet DD-MM-YYYY
+    daily_dates = []
+    for s in existing_sheets:
+        if re.match(r"^\d{2}-\d{2}-\d{4}$", s):
+            daily_dates.append(datetime.strptime(s, "%d-%m-%Y").replace(tzinfo=ICT))
+    latest_dt = max(daily_dates) if daily_dates else (end_dt - timedelta(days=1))
+
+    pending_dates = []
+    cur = latest_dt + timedelta(days=1)
+    while cur.date() <= end_dt.date():
+        pending_dates.append(cur)
+        cur += timedelta(days=1)
+
+    if not pending_dates:
+        print(f"[INFO] Already up to date through {end_dt.strftime('%d-%m-%Y')}. Exiting cleanly.")
+        return
+
+    db_obj = json.loads(db_path.read_text(encoding="utf-8")) if db_path.exists() else {"cases": []}
+    map_urls = json.loads(map_urls_path.read_text(encoding="utf-8")) if map_urls_path.exists() else {}
+    prev_links = {c.get("link", "") for c in db_obj.get("cases", [])}
+
+    for day_dt in pending_dates:
+        date_str = day_dt.strftime("%d-%m-%Y")
+        prev_str = (day_dt - timedelta(days=1)).strftime("%d-%m-%Y")
+        cutoff_label = f"{prev_str} 08:01 น. – {date_str} 08:00 น."
+        print(f"\n================ PROCESSING {date_str} ({cutoff_label}) ================")
+
+        candidates, _, _ = fetch_rss_candidates(day_dt, when_days=max(2, (now_ict.date() - day_dt.date()).days + 2))
+        cases = verify_and_extract_cases(date_str, cutoff_label, candidates, prev_links)
+        if not cases:
+            print(f"[WARN] No verified live cases found for {date_str}; skipping writes.")
+            continue
+
+        update_excel(xlsx_path, date_str, cases)
+        map_jpg = WORK_DIR / f"แผนที่เส้นทางการลำเลียงยาเสพติด_{date_str}.jpeg"
+        render_world_map(dash_path, map_jpg, date_str, cutoff_label, cases)
+        prepend_dashboard_html(dash_path, date_str, cutoff_label, cases)
+
+        db_obj["cases"] = cases + db_obj.get("cases", [])
+        db_obj["totalCases"] = len(db_obj["cases"])
+        db_obj["latestDate"] = date_str
+        db_obj["updatedAt"] = datetime.now(ICT).isoformat()
+        db_path.write_text(json.dumps(db_obj, ensure_ascii=False, indent=2), encoding="utf-8")
+
+        img_url = upload_catbox(map_jpg)
+        if img_url:
+            map_urls[date_str] = img_url
+            map_urls_path.write_text(json.dumps(map_urls, ensure_ascii=False, indent=2), encoding="utf-8")
+
+        if not dry_run:
+            drive_upload_or_update(
+                service, folder_id, xlsx_path,
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            )
+            drive_upload_or_update(service, folder_id, dash_path, "text/html")
+            drive_upload_or_update(service, folder_id, db_path, "application/json")
+            drive_upload_or_update(service, folder_id, map_urls_path, "application/json")
+            drive_upload_or_update(service, folder_id, map_jpg, "image/jpeg")
+            send_line_broadcast(date_str, cutoff_label, cases, img_url)
+        else:
+            print(f"[DRY_RUN] Skipped Drive upload & LINE broadcast for {date_str}")
+
+        for c in cases:
+            prev_links.add(c.get("link", ""))
+
+    print("\n[SUCCESS] Cloud Narcotics Intelligence Pipeline finished.")
+
+
+if __name__ == "__main__":
+    main()
