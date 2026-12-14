@@ -1,1 +1,47 @@
+name: Daily Global Narcotics Intelligence (08:00 ICT)
 
+on:
+  schedule:
+    # 01:00 UTC = 08:00 ICT (Thailand Time, UTC+7) every single day
+    - cron: '0 1 * * *'
+  workflow_dispatch:
+    inputs:
+      target_date:
+        description: 'Optional target date (DD-MM-YYYY). Leave blank for today (ICT).'
+        required: false
+        default: ''
+      dry_run:
+        description: 'Dry run (skip Google Drive upload & LINE broadcast)'
+        required: false
+        type: boolean
+        default: false
+
+jobs:
+  run-daily-intel:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Run 6-Step Narcotics Intelligence Pipeline
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
+          GDRIVE_FOLDER_ID: ${{ secrets.GDRIVE_FOLDER_ID }}
+          LINE_CHANNEL_ACCESS_TOKEN: ${{ secrets.LINE_CHANNEL_ACCESS_TOKEN }}
+          TARGET_DATE: ${{ github.event.inputs.target_date }}
+          DRY_RUN: ${{ github.event.inputs.dry_run }}
+        run: |
+          python scripts/run_daily_pipeline.py
