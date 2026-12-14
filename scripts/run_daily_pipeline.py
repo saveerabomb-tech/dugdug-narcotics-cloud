@@ -6,7 +6,7 @@ Runs daily at 08:00 ICT (01:00 UTC) without needing any local PC turned on.
 Architecture:
   0. Sync master files from Google Drive (auto-backfills any missed days chronologically)
   1A. Layer 1: 23-Feed, 8-Language Google News RSS Sweeper (Executive Tier — Live On-the-Spot Only)
-  1B. Layer 2: Gemini 3.5 Flash + Google Search Grounding (verify facts, resolve Direct URLs, deduplicate)
+  1B. Layer 2: Gemini 2.5 Flash + Google Search Grounding (verify facts, resolve Direct URLs, deduplicate)
   2. Update Master Excel (.xlsx) with 11 standard Thai columns + clickable hyperlinks
   3. Render 1920x1080 Dark Tactical GIS World Map JPEG (Natural Earth landmass + glowing arcs)
   4. Update Dashboard HTML + LINE Bot JSON DB (narcotics_db.json & map_urls.json) & upload all back to Google Drive
@@ -240,7 +240,7 @@ def fetch_rss_candidates(target_dt: datetime, when_days: int = 2):
 
 
 # ==============================================================================
-# 3. LAYER 2 — GEMINI 3.5 FLASH + GOOGLE SEARCH GROUNDING VERIFICATION
+# 3. LAYER 2 — GEMINI 2.5 FLASH + GOOGLE SEARCH GROUNDING VERIFICATION
 # ==============================================================================
 def resolve_direct_url(url: str) -> str:
     if not url or "vertexaisearch.cloud.google.com" not in url:
@@ -304,14 +304,26 @@ INSTRUCTIONS (STRICT):
    - "dCoord": [lon, lat] float pair for destination/seizure
 """
 
-    resp = client.models.generate_content(
-        model="gemini-2.5-flash",
-        contents=prompt,
-        config=types.GenerateContentConfig(
-            tools=[types.Tool(google_search=types.GoogleSearch())],
-            temperature=0.1,
-        ),
-    )
+    resp = None
+    last_err = None
+    for model_name in ["gemini-3.5-flash-lite", "gemini-3.0-flash", "gemini-2.5-flash-lite"]:
+        try:
+            print(f"[GEMINI] Trying model={model_name} ...")
+            resp = client.models.generate_content(
+                model=model_name,
+                contents=prompt,
+                config=types.GenerateContentConfig(
+                    tools=[types.Tool(google_search=types.GoogleSearch())],
+                    temperature=0.1,
+                ),
+            )
+            print(f"[GEMINI] Model {model_name} succeeded.")
+            break
+        except Exception as exc:
+            print(f"[GEMINI WARN] {model_name} failed: {exc}")
+            last_err = exc
+    if resp is None:
+        raise RuntimeError(f"All Gemini models failed. Last error: {last_err}")
 
     raw_text = (resp.text or "").strip()
     raw_text = re.sub(r"^```(?:json)?\s*", "", raw_text)
