@@ -2,8 +2,8 @@ name: Daily Global Narcotics Intelligence (08:00 ICT)
 
 on:
   schedule:
-    # 01:00 UTC = 08:00 ICT (Thailand Time, UTC+7) every single day
-    - cron: '0 1 * * *'
+    # 00:52 UTC = 07:52 ICT (avoids :00 global GitHub Actions rush hour -> delivers ~08:00 ICT)
+    - cron: '52 0 * * *'
   workflow_dispatch:
     inputs:
       target_date:
