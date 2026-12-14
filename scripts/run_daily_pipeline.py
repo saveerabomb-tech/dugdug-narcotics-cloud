@@ -244,17 +244,59 @@ def fetch_rss_candidates(target_dt: datetime, when_days: int = 2):
 # 3. LAYER 2 — GEMINI 2.5 FLASH + GOOGLE SEARCH GROUNDING VERIFICATION
 # ==============================================================================
 def resolve_direct_url(url: str) -> str:
-    if not url or "vertexaisearch.cloud.google.com" not in url:
-        return url
+    """Resolve Google News RSS & vertexaisearch redirects into clean Direct Article URLs."""
+    if not url:
+        return ""
+    if "news.google.com/rss/articles/" in url or "news.google.com/articles/" in url:
+        try:
+            from googlenewsdecoder import gnewsdecoder
+            res = gnewsdecoder(url, interval=0.4)
+            if isinstance(res, dict) and res.get("status") and res.get("decoded_url"):
+                return str(res["decoded_url"]).strip()
+        except Exception as exc:
+            print(f"[URL DECODE WARN] {exc}")
+    if "vertexaisearch.cloud.google.com" in url:
+        try:
+            r = requests.head(url, allow_redirects=False, timeout=8)
+            loc = r.headers.get("Location")
+            if loc and loc.startswith("http"):
+                return loc
+            r2 = requests.get(url, allow_redirects=True, timeout=10, stream=True)
+            return r2.url
+        except Exception:
+            return url
+    return url
+
+
+def verify_url_live(url: str) -> bool:
+    """Verify URL is reachable (HTTP 2xx/3xx/403-bot-wall allowed, 404/410/5xx/connection error rejected)."""
+    if not url or not url.startswith("http"):
+        return False
+    if "vertexaisearch.cloud.google.com" in url:
+        return False
     try:
-        r = requests.head(url, allow_redirects=False, timeout=8)
-        loc = r.headers.get("Location")
-        if loc and loc.startswith("http"):
-            return loc
-        r2 = requests.get(url, allow_redirects=True, timeout=10, stream=True)
-        return r2.url
-    except Exception:
-        return url
+        r = requests.head(
+            url,
+            allow_redirects=True,
+            timeout=8,
+            headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"},
+        )
+        if r.status_code in (200, 201, 202, 204, 301, 302, 303, 307, 308, 401, 403):
+            return True
+        if r.status_code == 405:
+            r2 = requests.get(
+                url,
+                allow_redirects=True,
+                timeout=8,
+                stream=True,
+                headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"},
+            )
+            return r2.status_code in (200, 201, 202, 204, 301, 302, 303, 307, 308, 401, 403)
+        print(f"[URL CHECK FAIL] HTTP {r.status_code} => {url[:90]}")
+        return False
+    except Exception as exc:
+        print(f"[URL CHECK FAIL] {exc} => {url[:90]}")
+        return False
 
 
 def verify_and_extract_cases(date_str: str, cutoff_label: str, candidates: list, prev_links: set):
@@ -262,9 +304,12 @@ def verify_and_extract_cases(date_str: str, cutoff_label: str, candidates: list,
     if not api_key:
         raise RuntimeError("Missing GEMINI_API_KEY secret")
 
-    cand_text = "\n".join(
-        f"- [{c['feed']}] ({c['pubICT']}) {c['title']} ({c['source']}) | rss={c.get('rssLink','')}" for c in candidates[:40]
-    )
+    cand_map = {}
+    cand_lines = []
+    for idx, c in enumerate(candidates[:40], start=1):
+        cand_map[idx] = c.get("rssLink", "")
+        cand_lines.append(f"- [ID={idx}] [{c['feed']}] ({c['pubICT']}) {c['title']} ({c['source']})")
+    cand_text = "\n".join(cand_lines)
 
     prompt_with_search = f"""You are a Senior Global Narcotics Intelligence Analyst.
 Target Date (T-0): {date_str}
@@ -294,6 +339,8 @@ INSTRUCTIONS (STRICT):
    - "unit": Thai unit ("กิโลกรัม", "เม็ด", "กรัม", "หัวพอต", "หลายรายการ")
    - "origin": Thai + English origin place
    - "dest": Thai + English destination / seizure location
+   - "country": specific arresting country/city in Thai for LINE headline — NEVER write "ต่างประเทศ" or "Overseas", e.g. "เม็กซิโก — ท่าเรือมันซานิโย", "ไนจีเรีย — สนามบินเอนูกู", "ประเทศไทย — ภาคใต้", "บราซิล"
+   - "method": concise Thai smuggling/concealment method for LINE headline, e.g. "ตู้คอนเทนเนอร์ / ซุกในหินอ่อน", "เครื่องบินพาณิชย์ / ซุกในกระเป๋าเดินทาง", "เรือเดินทะเล", "รถบรรทุกพ่วง", "ลักลอบข้ามชายแดน"
    - "transportCat": one of ["Air", "Maritime", "Land", "Mail"]
    - "transport": Thai description of concealment/transport mode
    - "suspect": Thai description of suspects
@@ -319,10 +366,10 @@ RULES (STRICT):
 - Global Airports / Seaports / Int'l Mail / Navy / Coast Guard: keep >= 1 kg (or >= $50,000 / >= 1,000 pills).
 - Foreign Domestic (non-Thailand, non-border): keep ONLY >= 100 kg (or >= 1 tonne / >= $1M / Clandestine Lab).
 - Deduplicate cross-language reports of the exact same incident into ONE record (pick the clearest headline and its rss=... URL).
-- For "link", copy the EXACT "rss=https://..." URL from the matching candidate line above.
+- For "candId", return the EXACT integer ID number from "[ID=...]" of the matching candidate line above (DO NOT invent or type URLs manually).
 - Estimate accurate [lon, lat] coordinates for "oCoord" and "dCoord" based on the city/country in the headline.
 - Return ONLY a strict JSON array of objects with exact keys:
-  "drug", "drugLabel", "amount", "kg", "pods", "arrests", "unit", "origin", "dest", "transportCat", "transport", "suspect", "agency", "notes" (prefixed with "[{date_str} | รอบ {cutoff_label}] "), "link", "oCoord", "dCoord".
+  "candId", "drug", "drugLabel", "amount", "kg", "pods", "arrests", "unit", "origin", "dest", "country" (specific Thai arresting country/city — NEVER "ต่างประเทศ" or "Overseas"), "method" (concise Thai smuggling/concealment method), "transportCat", "transport", "suspect", "agency", "notes" (prefixed with "[{date_str} | รอบ {cutoff_label}] "), "oCoord", "dCoord".
 """
 
     # Try v1beta first (supports newest Gemini 3.x / Flash-Lite + Google Search), then v1 fallback
@@ -404,15 +451,33 @@ RULES (STRICT):
     clean_cases = []
     seen_links = set(prev_links)
     for item in parsed:
-        link = resolve_direct_url(str(item.get("link", "")).strip())
-        if not link.startswith("http") or "vertexaisearch.cloud.google.com" in link:
+        # Never trust LLM-copied long base64 URLs: map directly from exact RSS candidate ID first
+        cand_id = item.get("candId")
+        raw_link = ""
+        if cand_id is not None:
+            try:
+                raw_link = cand_map.get(int(cand_id), "")
+            except Exception:
+                raw_link = ""
+        if not raw_link:
+            raw_link = str(item.get("link", "")).strip()
+
+        direct_link = resolve_direct_url(raw_link)
+        if not verify_url_live(direct_link):
+            # Fallback to exact uncorrupted RSS link if decoded publisher URL failed
+            if raw_link and raw_link != direct_link and verify_url_live(raw_link):
+                direct_link = raw_link
+            else:
+                print(f"[SKIP BROKEN LINK] {item.get('dest','')} => {direct_link[:90]}")
+                continue
+
+        if direct_link in seen_links:
             continue
-        if link in seen_links:
-            continue
-        seen_links.add(link)
+        seen_links.add(direct_link)
+        item.pop("candId", None)
         item["date"] = date_str
         item["drugs"] = item.get("drugs") or [item.get("drug", "Cocaine")]
-        item["link"] = link
+        item["link"] = direct_link
         clean_cases.append(item)
 
     print(f"[GEMINI] Verified {len(clean_cases)} clean live cases for {date_str}")
@@ -478,22 +543,32 @@ def update_excel(xlsx_path: Path, date_str: str, cases: list):
 
 
 # ==============================================================================
-# 5. RENDER 1920x1080 DARK TACTICAL GIS WORLD MAP (PILLOW + NATURAL EARTH SVG)
+# 5. RENDER 1920x1080 HD DARK TACTICAL GIS WORLD MAP (2x SUPERSAMPLED PILLOW)
 # ==============================================================================
 def render_world_map(dash_html_path: Path, out_jpg: Path, date_str: str, cutoff_label: str, cases: list):
     W, H = 1920, 1080
-    img = Image.new("RGB", (W, H), (7, 13, 25))
+    S = 2  # 2x supersampling (3840x2160 -> LANCZOS downsample to 1920x1080 for crisp anti-aliasing)
+    SW, SH = W * S, H * S
+
+    # Deep vertical navy gradient background
+    img = Image.new("RGBA", (SW, SH), (7, 13, 25, 255))
     draw = ImageDraw.Draw(img, "RGBA")
+    for y in range(0, SH, 4):
+        t = y / float(SH)
+        r = int(8 + (4 - 8) * t)
+        g = int(16 + (9 - 16) * t)
+        b = int(32 + (18 - 32) * t)
+        draw.rectangle([0, y, SW, y + 4], fill=(r, g, b, 255))
 
-    # Tactical grid
-    for x in range(0, W + 1, 96):
-        draw.line([(x, 0), (x, H)], fill=(56, 189, 248, 22), width=1)
-    for y in range(0, H + 1, 90):
-        draw.line([(0, y), (W, y)], fill=(56, 189, 248, 22), width=1)
+    # Ultra-subtle tactical lat/lon grid (matching original HD map)
+    for x in range(0, SW + 1, 96 * S):
+        draw.line([(x, 0), (x, SH)], fill=(56, 189, 248, 12), width=1)
+    for y in range(0, SH + 1, 90 * S):
+        draw.line([(0, y), (SW, y)], fill=(56, 189, 248, 12), width=1)
 
-    scale_x = W / 1000.0
-    scale_y = (H - 80) / 500.0
-    offset_y = 60.0
+    scale_x = SW / 1000.0
+    scale_y = (SH - 80 * S) / 500.0
+    offset_y = 60.0 * S
 
     # Parse real Natural Earth SVG path from Dashboard HTML
     html_text = dash_html_path.read_text(encoding="utf-8", errors="ignore")
@@ -505,34 +580,42 @@ def render_world_map(dash_html_path: Path, out_jpg: Path, date_str: str, cutoff_
                 for x, y in re.findall(r"(-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?)", poly_str)
             ]
             if len(pts) >= 3:
-                draw.polygon(pts, fill=(21, 34, 56, 255), outline=(56, 189, 248, 135))
+                draw.polygon(pts, fill=(21, 34, 56, 255), outline=(56, 189, 248, 125))
 
     def project(lon: float, lat: float):
         px = ((lon + 180.0) / 360.0) * 1000.0 * scale_x
         py = ((90.0 - lat) / 150.0) * 500.0 * scale_y + offset_y
         return px, py
 
-    def load_font(size: int, bold: bool = False):
+    def load_font(size_1x: int, bold: bool = False):
+        sz = int(size_1x * S)
         candidates = (
             [
                 "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
                 "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+                "C:/Windows/Fonts/segoeuib.ttf",
+                "C:/Windows/Fonts/arialbd.ttf",
             ]
             if bold
             else [
                 "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
                 "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+                "C:/Windows/Fonts/segoeui.ttf",
+                "C:/Windows/Fonts/arial.ttf",
             ]
         )
         for fp in candidates:
             if os.path.exists(fp):
-                return ImageFont.truetype(fp, size)
+                return ImageFont.truetype(fp, sz)
         return ImageFont.load_default()
 
-    f_main = load_font(28, bold=True)
-    f_sub = load_font(15, bold=False)
+    f_main = load_font(27, bold=True)
+    f_sub_hdr = load_font(14, bold=False)
+    f_leg_hdr = load_font(13, bold=True)
+    f_leg = load_font(13, bold=False)
     f_pin_t = load_font(14, bold=True)
     f_pin_s = load_font(12, bold=False)
+    f_wm = load_font(12, bold=True)
 
     colors = {
         "Methamphetamine": (249, 115, 22),
@@ -541,85 +624,196 @@ def render_world_map(dash_html_path: Path, out_jpg: Path, date_str: str, cutoff_
         "Ketamine": (168, 85, 247),
         "Etomidate": (16, 185, 129),
     }
+    legend_labels = {
+        "Methamphetamine": "Methamphetamine (Yaba / Ice)",
+        "Cocaine": "Cocaine",
+        "Heroin": "Heroin",
+        "Ketamine": "Ketamine",
+        "Etomidate": "Etomidate (K-Pods)",
+    }
 
-    # Draw arcs + pins
-    placed_boxes = []
-    for item in cases[:16]:
-        col = colors.get(item.get("drug", "Cocaine"), (56, 189, 248))
+    def ascii_clean(val: str, fallback: str = "") -> str:
+        s = re.sub(r"[^\x20-\x7E]", "", str(val or "")).strip(" ()-,/|")
+        s = re.sub(r"\s+", " ", s)
+        return s or fallback
+
+    # 1. Draw all smooth glowing Bezier route arcs + origin/destination markers first
+    present_drugs = []
+    pin_items = []
+    for item in cases:
+        drug = item.get("drug", "Cocaine")
+        if drug not in present_drugs and drug in colors:
+            present_drugs.append(drug)
+        col = colors.get(drug, (56, 189, 248))
         oc = item.get("oCoord") or [0, 0]
         dc = item.get("dCoord") or oc
         p1 = project(float(oc[0]), float(oc[1]))
         p2 = project(float(dc[0]), float(dc[1]))
 
         dist = math.hypot(p2[0] - p1[0], p2[1] - p1[1])
-        if dist > 15:
+        if dist > 18 * S:
             mx = (p1[0] + p2[0]) / 2.0
-            my = (p1[1] + p2[1]) / 2.0 - min(130.0, dist * 0.25)
+            my = (p1[1] + p2[1]) / 2.0 - min(145.0 * S, dist * 0.25)
             curve = []
-            for step in range(25):
-                t = step / 24.0
+            steps = 48
+            for step in range(steps + 1):
+                t = step / float(steps)
                 cx = (1 - t) ** 2 * p1[0] + 2 * (1 - t) * t * mx + t ** 2 * p2[0]
                 cy = (1 - t) ** 2 * p1[1] + 2 * (1 - t) * t * my + t ** 2 * p2[1]
                 curve.append((cx, cy))
-            draw.line(curve, fill=(col[0], col[1], col[2], 75), width=6)
-            draw.line(curve, fill=(col[0], col[1], col[2], 235), width=2)
+            draw.line(curve, fill=(col[0], col[1], col[2], 65), width=int(5.5 * S), joint="curve")
+            draw.line(curve, fill=(col[0], col[1], col[2], 235), width=int(2.0 * S), joint="curve")
 
+        # Destination glowing pin (delicate halo + crisp core matching original HD map)
         px, py = p2
-        draw.ellipse([px - 11, py - 11, px + 11, py + 11], fill=(col[0], col[1], col[2], 85))
-        draw.ellipse([px - 5, py - 5, px + 5, py + 5], fill=(col[0], col[1], col[2], 255))
+        draw.ellipse([px - 11 * S, py - 11 * S, px + 11 * S, py + 11 * S], fill=(col[0], col[1], col[2], 85))
+        draw.ellipse([px - 5.5 * S, py - 5.5 * S, px + 5.5 * S, py + 5.5 * S], fill=(col[0], col[1], col[2], 255))
+        pin_items.append((px, py, col, item))
 
-        # ASCII-safe short label for Linux DejaVu font
-        dest_txt = re.sub(r"[^\x20-\x7E]", "", str(item.get("dest", ""))).strip(" ()-,/")
-        if not dest_txt:
-            dest_txt = item.get("agency", "Operation")[:32]
-        amt_txt = re.sub(r"[^\x20-\x7E]", "", str(item.get("amount", ""))).strip()
-        sub_txt = f"{item.get('drug', '')} | {amt_txt}"[:44]
-        title_txt = dest_txt[:38]
-
-        bw = max(len(title_txt) * 8, len(sub_txt) * 7) + 22
-        bh = 44
-        bx, by = int(px) + 18, int(py) - 24
-        # Simple collision avoidance
-        for _ in range(12):
-            bx = max(18, min(W - bw - 18, bx))
-            by = max(116, min(H - bh - 18, by))
-            overlap = any(
-                not (bx + bw < ox or bx > ox + ow or by + bh < oy or by > oy + oh)
-                for ox, oy, ow, oh in placed_boxes
-            )
-            if not overlap:
+    # 2. Cluster nearby pins (within 70px @ 1x) so nearby hubs group cleanly without merging separate countries
+    clusters = []
+    cluster_radius = 70.0 * S
+    for px, py, col, item in pin_items:
+        merged = False
+        for cl in clusters:
+            if math.hypot(px - cl["px"], py - cl["py"]) <= cluster_radius:
+                cl["items"].append(item)
+                n = len(cl["items"])
+                cl["px"] = (cl["px"] * (n - 1) + px) / n
+                cl["py"] = (cl["py"] * (n - 1) + py) / n
+                merged = True
                 break
-            by += 52
-            if by + bh > H - 20:
-                by = 120
-                bx -= bw + 24
-        placed_boxes.append((bx, by, bw, bh))
-        draw.line([(px, py), (bx + bw / 2, by + bh / 2)], fill=(col[0], col[1], col[2], 160), width=1)
-        draw.rectangle([bx, by, bx + bw, by + bh], fill=(10, 18, 34, 228), outline=(col[0], col[1], col[2], 210), width=1)
-        draw.text((bx + 9, by + 6), title_txt, font=f_pin_t, fill=(255, 255, 255, 255))
-        draw.text((bx + 9, by + 24), sub_txt, font=f_pin_s, fill=(203, 213, 225, 255))
+        if not merged:
+            clusters.append({"px": px, "py": py, "col": col, "items": [item]})
 
-    # Title banner
-    draw.rectangle([28, 22, 960, 102], fill=(7, 13, 25, 225), outline=(56, 189, 248, 190), width=2)
-    draw.text((46, 30), "GLOBAL NARCOTICS INTELLIGENCE MAP", font=f_main, fill=(255, 255, 255, 255))
-    draw.text(
-        (48, 68),
-        f"{date_str}  |  24H CUTOFF (ICT)  |  {len(cases)} VERIFIED LIVE OPERATIONS (CLOUD)",
-        font=f_sub,
-        fill=(125, 211, 252, 255),
-    )
+    # 3. Reserved exclusion zones (Title banner top-left, Legend bottom-left)
+    leg_drugs = present_drugs if present_drugs else list(colors.keys())
+    leg_h = (42 + len(leg_drugs) * 24 + 14) * S
+    banner_box = (28 * S, 22 * S, 948 * S, 104 * S)
+    legend_box = (28 * S, SH - leg_h - 28 * S, 368 * S, SH - 28 * S)
+    placed_boxes = [banner_box, legend_box]
 
-    # Legend
-    draw.rectangle([28, H - 178, 360, H - 24], fill=(7, 13, 25, 225), outline=(56, 189, 248, 190), width=2)
-    draw.text((44, H - 168), "SUBSTANCE CLASSIFICATION", font=f_pin_t, fill=(125, 211, 252, 255))
-    ly = H - 144
-    for label, col in colors.items():
-        draw.ellipse([46, ly + 2, 58, ly + 14], fill=(col[0], col[1], col[2], 255))
-        draw.text((68, ly), label, font=f_pin_s, fill=(255, 255, 255, 255))
-        ly += 22
+    def boxes_overlap(a, b, pad=10 * S):
+        return not (a[2] + pad < b[0] or a[0] - pad > b[2] or a[3] + pad < b[1] or a[1] - pad > b[3])
 
-    img.save(out_jpg, format="JPEG", quality=92)
-    print(f"[MAP] Saved {out_jpg.name} ({out_jpg.stat().st_size:,} bytes)")
+    def short_drug(d: str) -> str:
+        return {"Methamphetamine": "Meth", "Etomidate": "Etomidate"}.get(d, d)
+
+    def pick_cluster_label(items_list: list) -> str:
+        for it in items_list:
+            cand = ascii_clean(it.get("dest", ""), "")
+            if cand and cand.lower() not in ("overseas", "international", "unknown"):
+                return cand.split(",")[0].split("-")[0].strip()[:28]
+        for it in items_list:
+            cand = ascii_clean(it.get("origin", ""), "")
+            if cand and cand.lower() not in ("overseas", "international", "unknown"):
+                return cand.split(",")[0].split("-")[0].strip()[:28]
+        for it in items_list:
+            cand = ascii_clean(it.get("agency", ""), "")
+            if cand:
+                return cand[:28]
+        return "Global Operation"
+
+    # 4. Draw crisp rounded callout boxes with smart 16-direction collision avoidance
+    candidate_offsets = [
+        (32, -54), (-32, -54), (32, 26), (-32, 26),
+        (0, -82), (0, 56), (90, -90), (-90, -90),
+        (90, 68), (-90, 68), (150, -30), (-150, -30),
+        (0, -135), (0, 110), (160, -110), (-160, -110),
+    ]
+
+    for cl in clusters[:14]:
+        px, py, col, cl_items = cl["px"], cl["py"], cl["col"], cl["items"]
+        if len(cl_items) == 1:
+            it = cl_items[0]
+            title_txt = ascii_clean(it.get("dest", ""), pick_cluster_label(cl_items))[:38]
+            amt = ascii_clean(it.get("amount", ""), "")
+            drug_nm = ascii_clean(it.get("drug", ""), "")
+            sub_txt = f"{amt} {drug_nm}".strip()[:48] if amt else drug_nm
+        else:
+            hub = pick_cluster_label(cl_items)
+            title_txt = f"{hub} ({len(cl_items)} Ops)"
+            parts = []
+            for it in cl_items[:3]:
+                a = ascii_clean(it.get("amount", ""), "")
+                d = short_drug(ascii_clean(it.get("drug", ""), ""))
+                piece = f"{a} {d}".strip() if a else d
+                if piece and (not parts or len(" + ".join(parts + [piece])) <= 56):
+                    parts.append(piece)
+            sub_txt = " + ".join(parts) or f"{len(cl_items)} Seizures"
+
+        tb1 = draw.textbbox((0, 0), title_txt, font=f_pin_t)
+        tb2 = draw.textbbox((0, 0), sub_txt, font=f_pin_s)
+        tw = max(tb1[2] - tb1[0], tb2[2] - tb2[0])
+        bw = tw + 28 * S
+        bh = 50 * S
+
+        best_box = None
+        for ox, oy in candidate_offsets:
+            if ox < 0:
+                bx = px + ox * S - bw
+            elif ox == 0:
+                bx = px - bw / 2.0
+            else:
+                bx = px + ox * S
+            by = py + oy * S
+            bx = max(22 * S, min(SW - bw - 22 * S, bx))
+            by = max(122 * S, min(SH - bh - 22 * S, by))
+            cand = (bx, by, bx + bw, by + bh)
+            if not any(boxes_overlap(cand, pb) for pb in placed_boxes):
+                best_box = cand
+                break
+
+        if best_box is None:
+            bx = max(22 * S, min(SW - bw - 22 * S, px + 26 * S))
+            by = max(122 * S, min(SH - bh - 22 * S, py - bh / 2.0))
+            best_box = (bx, by, bx + bw, by + bh)
+
+        placed_boxes.append(best_box)
+        bx1, by1, bx2, by2 = best_box
+
+        # Leader line from pin to closest edge of callout box
+        cx = max(bx1, min(bx2, px))
+        cy = max(by1, min(by2, py))
+        draw.line([(px, py), (cx, cy)], fill=(col[0], col[1], col[2], 165), width=int(1.3 * S))
+
+        # Sharp tactical rectangular callout box (exact match to original HD map)
+        draw.rectangle([bx1, by1, bx2, by2], fill=(10, 18, 34, 228), outline=(col[0], col[1], col[2], 215), width=int(1.4 * S))
+        draw.text((bx1 + 9 * S, by1 + 6 * S), title_txt, font=f_pin_t, fill=(255, 255, 255, 255))
+        draw.text((bx1 + 9 * S, by1 + 25 * S), sub_txt, font=f_pin_s, fill=(203, 213, 225, 255))
+
+    # 5. Executive Title Banner (Top-Left, sharp tactical rectangle)
+    try:
+        dt_disp = datetime.strptime(date_str, "%d-%m-%Y")
+        prev_disp = dt_disp - timedelta(days=1)
+        banner_sub = (
+            f"{dt_disp.strftime('%d %B %Y').upper()}  |  "
+            f"24H CUTOFF: {prev_disp.strftime('%d %b').upper()} 08:01 - {dt_disp.strftime('%d %b').upper()} 08:00 ICT  |  "
+            f"{len(cases)} GLOBAL OPERATIONS"
+        )
+    except Exception:
+        banner_sub = f"{date_str}  |  24H CUTOFF (ICT)  |  {len(cases)} GLOBAL OPERATIONS"
+
+    bx1, by1, bx2, by2 = banner_box
+    draw.rectangle([bx1, by1, bx2, by2], fill=(7, 13, 25, 225), outline=(56, 189, 248, 180), width=2 * S)
+    draw.text((bx1 + 18 * S, by1 + 10 * S), "GLOBAL NARCOTICS INTELLIGENCE MAP", font=f_main, fill=(255, 255, 255, 255))
+    draw.text((bx1 + 20 * S, by1 + 48 * S), banner_sub, font=f_sub_hdr, fill=(125, 211, 252, 255))
+
+    # 6. Substance Classification Legend (Bottom-Left, sharp tactical rectangle)
+    lx1, ly1, lx2, ly2 = legend_box
+    draw.rectangle([lx1, ly1, lx2, ly2], fill=(7, 13, 25, 225), outline=(56, 189, 248, 180), width=2 * S)
+    draw.text((lx1 + 16 * S, ly1 + 11 * S), "SUBSTANCE CLASSIFICATION", font=f_leg_hdr, fill=(125, 211, 252, 255))
+    cy_leg = ly1 + 38 * S
+    for dkey in leg_drugs:
+        col = colors[dkey]
+        draw.ellipse([lx1 + 18 * S, cy_leg + 3 * S, lx1 + 30 * S, cy_leg + 15 * S], fill=(col[0], col[1], col[2], 255))
+        draw.text((lx1 + 40 * S, cy_leg), legend_labels.get(dkey, dkey), font=f_leg, fill=(255, 255, 255, 255))
+        cy_leg += 24 * S
+
+    # Downsample 2x -> 1920x1080 with LANCZOS for silky-smooth anti-aliasing
+    final_img = img.convert("RGB").resize((W, H), Image.Resampling.LANCZOS)
+    final_img.save(out_jpg, format="JPEG", quality=93, subsampling=0)
+    print(f"[MAP] Saved HD 2x-supersampled {out_jpg.name} ({out_jpg.stat().st_size:,} bytes)")
 
 
 # ==============================================================================
@@ -678,7 +872,18 @@ def send_line_broadcast(date_str: str, cutoff_label: str, cases: list, img_url: 
                     "layout": "vertical",
                     "flex": 4,
                     "contents": [
-                        {"type": "text", "text": f"{i}. {c.get('dest', '')}", "size": "xs", "weight": "bold", "color": "#F8FAFC", "wrap": True},
+                        {
+                            "type": "text",
+                            "text": (
+                                f"{i}. {c.get('country') or c.get('dest', '')} ({c.get('method') or c.get('transport', '')})"
+                                if (c.get("method") or c.get("transport"))
+                                else f"{i}. {c.get('country') or c.get('dest', '')}"
+                            ),
+                            "size": "xs",
+                            "weight": "bold",
+                            "color": "#F8FAFC",
+                            "wrap": True,
+                        },
                         {"type": "text", "text": f"{c.get('drugLabel', c.get('drug', ''))} | {c.get('amount', '')}", "size": "xxs", "color": "#94A3B8", "wrap": True, "margin": "xs"},
                     ],
                 }
@@ -842,7 +1047,13 @@ def main():
             drive_upload_or_update(service, folder_id, dash_path, "text/html")
             drive_upload_or_update(service, folder_id, db_path, "application/json")
             drive_upload_or_update(service, folder_id, map_urls_path, "application/json")
-            drive_upload_or_update(service, folder_id, map_jpg, "image/jpeg")
+            # Note: Personal Google Drive Service Accounts can UPDATE existing user-owned files
+            # but cannot CREATE brand-new files (storageQuotaExceeded). Map JPEG is already hosted
+            # at img_url (saved in map_urls.json for LINE OA & Bot) and uploaded as GitHub Artifact.
+            try:
+                drive_upload_or_update(service, folder_id, map_jpg, "image/jpeg")
+            except Exception as exc:
+                print(f"[DRIVE WARN] Skipping new JPEG creation on personal Drive (hosted at {img_url}): {exc}")
             send_line_broadcast(date_str, cutoff_label, cases, img_url)
         else:
             print(f"[DRY_RUN] Skipped Drive upload & LINE broadcast for {date_str}")
