@@ -6,7 +6,7 @@ Runs daily at 08:00 ICT (01:00 UTC) without needing any local PC turned on.
 Architecture:
   0. Sync master files from Google Drive (auto-backfills any missed days chronologically)
   1A. Layer 1: 23-Feed, 8-Language Google News RSS Sweeper (Executive Tier — Live On-the-Spot Only)
-  1B. Layer 2: Gemini 2.5 Flash + Google Search Grounding (verify facts, resolve Direct URLs, deduplicate)
+  1B. Layer 2: Gemini 3.5 Flash + Google Search Grounding (verify facts, resolve Direct URLs, deduplicate)
   2. Update Master Excel (.xlsx) with 11 standard Thai columns + clickable hyperlinks
   3. Render 1920x1080 Dark Tactical GIS World Map JPEG (Natural Earth landmass + glowing arcs)
   4. Update Dashboard HTML + LINE Bot JSON DB (narcotics_db.json & map_urls.json) & upload all back to Google Drive
