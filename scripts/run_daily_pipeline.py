@@ -228,6 +228,7 @@ def fetch_rss_candidates(target_dt: datetime, when_days: int = 2):
                         "pubICT": pub_dt.strftime("%d-%m-%Y %H:%M"),
                         "title": clean_title,
                         "source": entry.get("source", {}).get("title", ""),
+                        "rssLink": entry.get("link", ""),
                     }
                 )
         except Exception as exc:
@@ -261,9 +262,8 @@ def verify_and_extract_cases(date_str: str, cutoff_label: str, candidates: list,
     if not api_key:
         raise RuntimeError("Missing GEMINI_API_KEY secret")
 
-    client = genai.Client(api_key=api_key)
     cand_text = "\n".join(
-        f"- [{c['feed']}] ({c['pubICT']}) {c['title']} ({c['source']})" for c in candidates[:40]
+        f"- [{c['feed']}] ({c['pubICT']}) {c['title']} ({c['source']}) | rss={c.get('rssLink','')}" for c in candidates[:40]
     )
 
     prompt = f"""You are a Senior Global Narcotics Intelligence Analyst.
@@ -304,26 +304,69 @@ INSTRUCTIONS (STRICT):
    - "dCoord": [lon, lat] float pair for destination/seizure
 """
 
+    # Try v1beta first (supports newest Gemini 3.x / Flash-Lite + Google Search), then v1 fallback
     resp = None
     last_err = None
-    for model_name in ["gemini-3.5-flash-lite", "gemini-3.0-flash", "gemini-2.5-flash-lite"]:
+    for api_ver in ("v1beta", "v1"):
+        ver_client = genai.Client(api_key=api_key, http_options=types.HttpOptions(api_version=api_ver))
+        discovered = []
         try:
-            print(f"[GEMINI] Trying model={model_name} ...")
-            resp = client.models.generate_content(
-                model=model_name,
-                contents=prompt,
-                config=types.GenerateContentConfig(
-                    tools=[types.Tool(google_search=types.GoogleSearch())],
-                    temperature=0.1,
-                ),
-            )
-            print(f"[GEMINI] Model {model_name} succeeded.")
-            break
+            for m in ver_client.models.list():
+                mname = (getattr(m, "name", "") or "").replace("models/", "")
+                actions = getattr(m, "supported_actions", None) or []
+                if "gemini" in mname and ("generateContent" in actions or not actions):
+                    if not any(bad in mname for bad in ("embedding", "tts", "image", "audio", "robotics", "veo", "lyria")):
+                        discovered.append(mname)
+            print(f"[GEMINI:{api_ver}] Available models ({len(discovered)}): {discovered[:12]}")
         except Exception as exc:
-            print(f"[GEMINI WARN] {model_name} failed: {exc}")
-            last_err = exc
+            print(f"[GEMINI:{api_ver} WARN] models.list() failed: {exc}")
+
+        preferred = [
+            "gemini-3.5-flash",
+            "gemini-3.5-flash-lite",
+            "gemini-3.5-flash-preview",
+            "gemini-3.5-flash-lite-preview",
+            "gemini-3-flash-preview",
+            "gemini-3-flash",
+            "gemini-2.5-flash",
+            "gemini-2.5-flash-lite",
+        ]
+        # Prefer newest flash models discovered on THIS key
+        model_queue = [m for m in preferred if m in discovered] + [
+            m for m in discovered if "flash" in m and m not in preferred
+        ]
+        if not model_queue:
+            model_queue = ["gemini-3.5-flash-lite", "gemini-3.5-flash"]
+
+        for model_name in model_queue[:6]:
+            for use_search in (True, False):
+                try:
+                    mode_lbl = "with-search" if use_search else "rss-only"
+                    print(f"[GEMINI:{api_ver}] Trying model={model_name} ({mode_lbl}) ...")
+                    cfg = (
+                        types.GenerateContentConfig(
+                            tools=[types.Tool(google_search=types.GoogleSearch())],
+                            temperature=0.1,
+                        )
+                        if use_search
+                        else types.GenerateContentConfig(temperature=0.1)
+                    )
+                    resp = ver_client.models.generate_content(
+                        model=model_name,
+                        contents=prompt,
+                        config=cfg,
+                    )
+                    print(f"[GEMINI:{api_ver}] Model {model_name} ({mode_lbl}) succeeded.")
+                    break
+                except Exception as exc:
+                    print(f"[GEMINI:{api_ver} WARN] {model_name} ({mode_lbl}) failed: {exc}")
+                    last_err = exc
+            if resp is not None:
+                break
+        if resp is not None:
+            break
     if resp is None:
-        raise RuntimeError(f"All Gemini models failed. Last error: {last_err}")
+        raise RuntimeError(f"All Gemini models failed across v1beta & v1. Last error: {last_err}")
 
     raw_text = (resp.text or "").strip()
     raw_text = re.sub(r"^```(?:json)?\s*", "", raw_text)
@@ -344,6 +387,7 @@ INSTRUCTIONS (STRICT):
             continue
         seen_links.add(link)
         item["date"] = date_str
+        item["drugs"] = item.get("drugs") or [item.get("drug", "Cocaine")]
         item["link"] = link
         clean_cases.append(item)
 
