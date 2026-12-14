@@ -266,7 +266,7 @@ def verify_and_extract_cases(date_str: str, cutoff_label: str, candidates: list,
         f"- [{c['feed']}] ({c['pubICT']}) {c['title']} ({c['source']}) | rss={c.get('rssLink','')}" for c in candidates[:40]
     )
 
-    prompt = f"""You are a Senior Global Narcotics Intelligence Analyst.
+    prompt_with_search = f"""You are a Senior Global Narcotics Intelligence Analyst.
 Target Date (T-0): {date_str}
 24-Hour Rolling Cutoff (ICT): {cutoff_label}
 
@@ -304,6 +304,27 @@ INSTRUCTIONS (STRICT):
    - "dCoord": [lon, lat] float pair for destination/seizure
 """
 
+    prompt_rss_only = f"""You are a Senior Global Narcotics Intelligence Analyst.
+Target Date (T-0): {date_str}
+24-Hour Rolling Cutoff (ICT): {cutoff_label}
+
+You DO NOT need web search. Extract and structure the genuine LIVE ON-THE-SPOT narcotics seizures directly from the verified RSS news candidates below (already filtered inside the exact 24-hour window from 23 global/8-language feeds):
+{cand_text}
+
+RULES (STRICT):
+- ONLY 5 target drugs: Heroin, Cocaine, Ketamine, Methamphetamine, Etomidate.
+- EXCLUDE pure cannabis/hashish stories (KEEP only if co-seized with one of the 5 target drugs).
+- EXCLUDE multi-month cumulative investigation totals, court verdicts/sentencings, annual/monthly stats, opinion articles, and drug destruction events.
+- Thailand: keep all notable live busts. Global Etomidate / K-pods / Space Oil: keep all live busts.
+- Global Airports / Seaports / Int'l Mail / Navy / Coast Guard: keep >= 1 kg (or >= $50,000 / >= 1,000 pills).
+- Foreign Domestic (non-Thailand, non-border): keep ONLY >= 100 kg (or >= 1 tonne / >= $1M / Clandestine Lab).
+- Deduplicate cross-language reports of the exact same incident into ONE record (pick the clearest headline and its rss=... URL).
+- For "link", copy the EXACT "rss=https://..." URL from the matching candidate line above.
+- Estimate accurate [lon, lat] coordinates for "oCoord" and "dCoord" based on the city/country in the headline.
+- Return ONLY a strict JSON array of objects with exact keys:
+  "drug", "drugLabel", "amount", "kg", "pods", "arrests", "unit", "origin", "dest", "transportCat", "transport", "suspect", "agency", "notes" (prefixed with "[{date_str} | รอบ {cutoff_label}] "), "link", "oCoord", "dCoord".
+"""
+
     # Try v1beta first (supports newest Gemini 3.x / Flash-Lite + Google Search), then v1 fallback
     resp = None
     last_err = None
@@ -331,29 +352,32 @@ INSTRUCTIONS (STRICT):
             "gemini-2.5-flash",
             "gemini-2.5-flash-lite",
         ]
-        # Prefer newest flash models discovered on THIS key
         model_queue = [m for m in preferred if m in discovered] + [
             m for m in discovered if "flash" in m and m not in preferred
         ]
         if not model_queue:
-            model_queue = ["gemini-3.5-flash-lite", "gemini-3.5-flash"]
+            model_queue = ["gemini-3.5-flash", "gemini-3.5-flash-lite"]
 
         for model_name in model_queue[:6]:
             for use_search in (True, False):
                 try:
                     mode_lbl = "with-search" if use_search else "rss-only"
                     print(f"[GEMINI:{api_ver}] Trying model={model_name} ({mode_lbl}) ...")
-                    cfg = (
-                        types.GenerateContentConfig(
+                    if use_search:
+                        cfg = types.GenerateContentConfig(
                             tools=[types.Tool(google_search=types.GoogleSearch())],
                             temperature=0.1,
                         )
-                        if use_search
-                        else types.GenerateContentConfig(temperature=0.1)
-                    )
+                        cur_prompt = prompt_with_search
+                    else:
+                        cfg = types.GenerateContentConfig(
+                            response_mime_type="application/json",
+                            temperature=0.1,
+                        )
+                        cur_prompt = prompt_rss_only
                     resp = ver_client.models.generate_content(
                         model=model_name,
-                        contents=prompt,
+                        contents=cur_prompt,
                         config=cfg,
                     )
                     print(f"[GEMINI:{api_ver}] Model {model_name} ({mode_lbl}) succeeded.")
@@ -373,7 +397,7 @@ INSTRUCTIONS (STRICT):
     raw_text = re.sub(r"\s*```$", "", raw_text)
     m = re.search(r"\[[\s\S]*\]", raw_text)
     if not m:
-        print("[GEMINI WARN] No JSON array returned")
+        print(f"[GEMINI WARN] No JSON array returned. Preview: {raw_text[:300]}")
         return []
 
     parsed = json.loads(m.group(0))
