@@ -1007,8 +1007,8 @@ def main():
         print(f"[INFO] Already up to date through {end_dt.strftime('%d-%m-%Y')}. Exiting cleanly.")
         return
 
-    db_obj = json.loads(db_path.read_text(encoding="utf-8")) if db_path.exists() else {"cases": []}
-    map_urls = json.loads(map_urls_path.read_text(encoding="utf-8")) if map_urls_path.exists() else {}
+    db_obj = json.loads(db_path.read_text(encoding="utf-8-sig")) if db_path.exists() else {"cases": []}
+    map_urls = json.loads(map_urls_path.read_text(encoding="utf-8-sig")) if map_urls_path.exists() else {}
     prev_links = {c.get("link", "") for c in db_obj.get("cases", [])}
 
     for day_dt in pending_dates:
