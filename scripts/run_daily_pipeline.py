@@ -333,23 +333,23 @@ INSTRUCTIONS (STRICT):
 3. Return ONLY a valid JSON array (no markdown fences) where each object has:
    - "drug": one of ["Methamphetamine", "Cocaine", "Heroin", "Ketamine", "Etomidate"]
    - "drugLabel": Thai + English label, e.g. "Cocaine (โคเคน)" or "Methamphetamine (ยาบ้า)"
-   - "amount": concise Thai quantity string, e.g. "1,500 กิโลกรัม (1.5 ตัน)"
+   - "amount": concise English-unit quantity string for both map & LINE, e.g. "1.5 tonnes (1,500 kg)", "148 kg", "4.8M pills"
    - "kg": numeric kg estimate (float, 0 if unknown)
    - "pods": numeric etomidate pods count (int, 0 if none)
    - "arrests": integer count of arrested suspects (0 if unknown)
    - "unit": Thai unit ("กิโลกรัม", "เม็ด", "กรัม", "หัวพอต", "หลายรายการ")
-   - "origin": Thai + English origin place
-   - "dest": Thai + English destination / seizure location
+   - "origin": concise ENGLISH origin place / departure hub (e.g. "Ecuador", "Colombia", "Istanbul, Turkey", "Northern Border (Myanmar/Laos)", "Mexico")
+   - "dest": concise ENGLISH seizure city + country for map label (NEVER Thai-only, e.g. "Durres Port, Albania", "Don Mueang, Bangkok, Thailand", "Auckland, New Zealand", "San Diego, USA", "Hong Kong Int'l Airport")
    - "country": specific arresting country/city in Thai for LINE headline — NEVER write "ต่างประเทศ" or "Overseas", e.g. "เม็กซิโก — ท่าเรือมันซานิโย", "ไนจีเรีย — สนามบินเอนูกู", "ประเทศไทย — ภาคใต้", "บราซิล"
    - "method": concise Thai smuggling/concealment method for LINE headline, e.g. "ตู้คอนเทนเนอร์ / ซุกในหินอ่อน", "เครื่องบินพาณิชย์ / ซุกในกระเป๋าเดินทาง", "เรือเดินทะเล", "รถบรรทุกพ่วง", "ลักลอบข้ามชายแดน"
    - "transportCat": one of ["Air", "Maritime", "Land", "Mail"]
-   - "transport": Thai description of concealment/transport mode
+   - "transport": concise ENGLISH transport/concealment mode for map sub-label (e.g. "Fruit Container", "Commercial Air", "Maritime Vessel", "Cross-Border Vehicle", "Clandestine Lab")
    - "suspect": Thai description of suspects
    - "agency": arresting agency name
    - "notes": concise Thai intelligence summary prefixed with "[{date_str} | รอบ {cutoff_label}] "
    - "link": DIRECT article URL (https://...) — NEVER vertexaisearch redirect, NEVER homepage
-   - "oCoord": [lon, lat] float pair for origin
-   - "dCoord": [lon, lat] float pair for destination/seizure
+   - "oCoord": [lon, lat] float pair for REAL trafficking origin/departure hub (MUST differ from dCoord for international, airport, maritime, and cross-border seizures so route arcs render on the map!)
+   - "dCoord": [lon, lat] float pair for seizure city/port/airport
 """
 
     prompt_rss_only = f"""You are a Senior Global Narcotics Intelligence Analyst.
@@ -366,9 +366,14 @@ RULES (STRICT):
 - Thailand: keep all notable live busts. Global Etomidate / K-pods / Space Oil: keep all live busts.
 - Global Airports / Seaports / Int'l Mail / Navy / Coast Guard: keep >= 1 kg (or >= $50,000 / >= 1,000 pills).
 - Foreign Domestic (non-Thailand, non-border): keep ONLY >= 100 kg (or >= 1 tonne / >= $1M / Clandestine Lab).
-- Deduplicate cross-language reports of the exact same incident into ONE record (pick the clearest headline and its rss=... URL).
+- Deduplicate cross-language reports of the exact same incident into ONE record.
 - For "candId", return the EXACT integer ID number from "[ID=...]" of the matching candidate line above (DO NOT invent or type URLs manually).
-- Estimate accurate [lon, lat] coordinates for "oCoord" and "dCoord" based on the city/country in the headline.
+- CRITICAL FOR MAP QUALITY:
+  * "dest" MUST be in clear ENGLISH "City, Country" (e.g. "Durres Port, Albania", "Don Mueang, Bangkok, Thailand", "Auckland, New Zealand", "Costa Rica (Pacific)", "Hong Kong Int'l Airport") — NEVER Thai-only!
+  * "origin" MUST be in clear ENGLISH (e.g. "Ecuador", "Colombia", "Istanbul, Turkey", "Mexico", "Golden Triangle / Laos").
+  * "amount" MUST use English units (e.g. "1.4 tonnes", "2 tonnes", "148 kg", "3.3 kg").
+  * "transport" MUST be a short ENGLISH concealment/mode label (e.g. "Fruit Container", "Commercial Air", "Pacific Vessel", "Border Vehicle").
+  * "oCoord" and "dCoord" MUST be accurate [lon, lat] pairs where "oCoord" is the real trafficking origin/departure hub (DIFFERENT from "dCoord" for all international, maritime, airport, and border seizures so glowing route arcs appear on the world map!).
 - Return ONLY a strict JSON array of objects with exact keys:
   "candId", "drug", "drugLabel", "amount", "kg", "pods", "arrests", "unit", "origin", "dest", "country" (specific Thai arresting country/city — NEVER "ต่างประเทศ" or "Overseas"), "method" (concise Thai smuggling/concealment method), "transportCat", "transport", "suspect", "agency", "notes" (prefixed with "[{date_str} | รอบ {cutoff_label}] "), "oCoord", "dCoord".
 """
@@ -703,15 +708,37 @@ def render_world_map(dash_html_path: Path, out_jpg: Path, date_str: str, cutoff_
     def short_drug(d: str) -> str:
         return {"Methamphetamine": "Meth", "Etomidate": "Etomidate"}.get(d, d)
 
+    th_to_en_place = [
+        ("ประเทศไทย", "Thailand"), ("ไทย", "Thailand"), ("ฮ่องกง", "Hong Kong"),
+        ("นิวซีแลนด์", "New Zealand"), ("ออสเตรเลีย", "Australia"), ("แอลเบเนีย", "Albania"),
+        ("คอสตาริกา", "Costa Rica"), ("บราซิล", "Brazil"), ("สหรัฐอเมริกา", "USA"),
+        ("เม็กซิโก", "Mexico"), ("โคลอมเบีย", "Colombia"), ("สเปน", "Spain"),
+        ("เนเธอร์แลนด์", "Netherlands"), ("เบลเยียม", "Belgium"), ("ฝรั่งเศส", "France"),
+        ("เยอรมนี", "Germany"), ("อิตาลี", "Italy"), ("อังกฤษ", "UK"),
+        ("อินเดีย", "India"), ("มาเลเซีย", "Malaysia"), ("สิงคโปร์", "Singapore"),
+        ("อินโดนีเซีย", "Indonesia"), ("ฟิลิปปินส์", "Philippines"), ("เวียดนาม", "Vietnam"),
+        ("ญี่ปุ่น", "Japan"), ("เกาหลีใต้", "South Korea"), ("จีน", "China"), ("ไต้หวัน", "Taiwan"),
+        ("มาเก๊า", "Macau"), ("เนปาล", "Nepal"), ("ศรีลังกา", "Sri Lanka"), ("บังกลาเทศ", "Bangladesh"),
+        ("ไนจีเรีย", "Nigeria"), ("กานา", "Ghana"), ("แอฟริกาใต้", "South Africa"),
+        ("ตุรกี", "Turkey"), ("ดูไบ", "Dubai, UAE"), ("แคนาดา", "Canada"), ("เปรู", "Peru"),
+        ("เอกวาดอร์", "Ecuador"), ("ปานามา", "Panama"), ("ตรินิแดด", "Trinidad & Tobago"),
+    ]
+
     def pick_cluster_label(items_list: list) -> str:
         for it in items_list:
             cand = ascii_clean(it.get("dest", ""), "")
             if cand and cand.lower() not in ("overseas", "international", "unknown"):
-                return cand.split(",")[0].split("-")[0].strip()[:28]
+                return cand[:34]
+        for it in items_list:
+            ctry = str(it.get("country", ""))
+            for th, en in th_to_en_place:
+                if th in ctry:
+                    ag = ascii_clean(it.get("agency", ""), "")
+                    return f"{en} ({ag[:12]})" if ag else en
         for it in items_list:
             cand = ascii_clean(it.get("origin", ""), "")
             if cand and cand.lower() not in ("overseas", "international", "unknown"):
-                return cand.split(",")[0].split("-")[0].strip()[:28]
+                return cand[:30]
         for it in items_list:
             cand = ascii_clean(it.get("agency", ""), "")
             if cand:
