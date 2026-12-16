@@ -19,6 +19,7 @@ import math
 import os
 import re
 import sys
+import time
 import urllib.parse
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
@@ -95,18 +96,18 @@ def drive_upload_or_update(service, folder_id: str, local_path: Path, mime_type:
 # 2. LAYER 1 — 23-FEED, 8-LANGUAGE RSS SWEEPER (EXECUTIVE TIER — LIVE ONLY)
 # ==============================================================================
 FEEDS = [
-    ("Airport-Global",    "en-US", "US", "US:en",      "airport (cocaine OR heroin OR methamphetamine OR ketamine OR etomidate) (arrested OR busted OR seized)"),
-    ("Port-Maritime",     "en-US", "US", "US:en",      '(port OR container OR vessel OR speedboat OR navy OR "coast guard") (cocaine OR heroin OR methamphetamine) seized'),
+    ("Airport-Global",    "en-US", "US", "US:en",      "airport (cocaine OR heroin OR methamphetamine OR ketamine OR etomidate) (seized OR seizes OR arrested OR busted OR busts)"),
+    ("Port-Maritime",     "en-US", "US", "US:en",      '(port OR container OR vessel OR speedboat OR navy OR "coast guard") (cocaine OR heroin OR methamphetamine) (seized OR seizes OR intercepts)'),
     ("West-Africa",       "en-US", "US", "US:en",      '(Ghana OR Accra OR Nigeria OR Lagos OR NDLEA OR NACOC OR Senegal OR "Ivory Coast") (cocaine OR heroin OR meth OR ketamine)'),
     ("South-East-Africa", "en-US", "US", "US:en",      '("South Africa" OR Johannesburg OR Kenya OR Nairobi OR Ethiopia OR Uganda OR Tanzania OR Morocco OR Egypt) (cocaine OR heroin OR meth)'),
-    ("South-Asia",        "en-US", "US", "US:en",      '(Bangladesh OR Dhaka OR "Sri Lanka" OR Katunayake OR India OR Pakistan OR Nepal) (cocaine OR heroin OR meth OR ketamine) (seized OR arrested)'),
-    ("Middle-East",       "en-US", "US", "US:en",      "(Dubai OR UAE OR Saudi OR Qatar OR Oman OR Jordan OR Turkey OR Iran) (cocaine OR heroin OR meth OR captagon) seized"),
-    ("ASEAN-EN",          "en-US", "US", "US:en",      "(Singapore OR Malaysia OR Indonesia OR Philippines OR Vietnam OR Cambodia OR Myanmar) (methamphetamine OR heroin OR ketamine OR cocaine OR etomidate) seized"),
-    ("East-Asia-EN",      "en-US", "US", "US:en",      '("Hong Kong" OR Taiwan OR Japan OR Korea OR China) (cocaine OR methamphetamine OR ketamine OR heroin OR etomidate OR "space oil") seized'),
-    ("Europe-UK-EN",      "en-US", "US", "US:en",      "(UK OR Ireland OR Spain OR Netherlands OR Belgium OR France OR Germany OR Italy OR Europol) (cocaine OR heroin OR ketamine OR meth) seized"),
-    ("North-America-EN",  "en-US", "US", "US:en",      "(USA OR Canada OR CBP OR DEA OR RCMP OR CBSA) (cocaine OR heroin OR methamphetamine OR ketamine) seized"),
-    ("Oceania-EN",        "en-US", "US", "US:en",      '(Australia OR "New Zealand" OR AFP OR ABF OR Fiji) (cocaine OR methamphetamine OR heroin OR ketamine) seized'),
-    ("Etomidate-Global",  "en-US", "US", "US:en",      '(etomidate OR "K-pods" OR "space oil" OR "zombie vape") (seized OR arrested OR raid)'),
+    ("South-Asia",        "en-US", "US", "US:en",      '(Bangladesh OR Dhaka OR "Sri Lanka" OR Katunayake OR Maldives OR India OR Pakistan OR Nepal) (cocaine OR heroin OR meth OR ketamine) (seized OR seizes OR arrested)'),
+    ("Middle-East",       "en-US", "US", "US:en",      "(Dubai OR UAE OR Saudi OR Qatar OR Oman OR Jordan OR Turkey OR Iran) (cocaine OR heroin OR meth OR captagon) (seized OR seizes OR busts)"),
+    ("ASEAN-EN",          "en-US", "US", "US:en",      "(Singapore OR Malaysia OR Indonesia OR Philippines OR Vietnam OR Cambodia OR Myanmar) (methamphetamine OR heroin OR ketamine OR cocaine OR etomidate) (seized OR seizes OR arrested)"),
+    ("East-Asia-EN",      "en-US", "US", "US:en",      '("Hong Kong" OR Taiwan OR Japan OR Korea OR China) (cocaine OR methamphetamine OR ketamine OR heroin OR etomidate OR "space oil") (seized OR seizes OR arrested OR busts)'),
+    ("Europe-UK-EN",      "en-US", "US", "US:en",      "(UK OR Ireland OR Spain OR Netherlands OR Belgium OR France OR Germany OR Italy OR Europol) (cocaine OR heroin OR ketamine OR meth) (seized OR seizes OR busts)"),
+    ("North-America-EN",  "en-US", "US", "US:en",      "(USA OR Canada OR CBP OR DEA OR RCMP OR CBSA) (cocaine OR heroin OR methamphetamine OR ketamine) (seized OR seizes OR arrested)"),
+    ("Oceania-EN",        "en-US", "US", "US:en",      '(Australia OR "New Zealand" OR AFP OR ABF OR Fiji) (cocaine OR methamphetamine OR heroin OR ketamine) (seized OR seizes OR arrested)'),
+    ("Etomidate-Global",  "en-US", "US", "US:en",      '(etomidate OR "K-pods" OR "space oil" OR "zombie vape") (seized OR seizes OR arrested OR raid)'),
     ("Spanish-LatAm",     "es-419","CO", "CO:es-419",  "(incautan OR decomisan OR incautados) (cocaína OR metanfetamina OR heroína OR ketamina)"),
     ("Spanish-Spain",     "es",    "ES", "ES:es",      "(incautan OR intervenidos OR decomisan) (cocaína OR heroína OR metanfetamina OR ketamina) (policía OR guardia OR aduanas)"),
     ("French-Global",     "fr",    "FR", "FR:fr",      "(saisie OR saisis OR interpellé) (cocaïne OR héroïne OR méthamphétamine OR kétamine) (douanes OR police OR marine)"),
@@ -633,7 +634,10 @@ def render_world_map(dash_html_path: Path, out_jpg: Path, date_str: str, cutoff_
     }
 
     def ascii_clean(val: str, fallback: str = "") -> str:
-        s = re.sub(r"[^\x20-\x7E]", "", str(val or "")).strip(" ()-,/|")
+        s = str(val or "")
+        for th, en in [("ตัน", " tonnes"), ("กิโลกรัม", " kg"), ("กก.", " kg"), ("กรัม", " g"), ("เม็ด", " pills"), ("หัวพอต", " pods")]:
+            s = s.replace(th, en)
+        s = re.sub(r"[^\x20-\x7E]", "", s).strip(" ()-,/|")
         s = re.sub(r"\s+", " ", s)
         return s or fallback
 
@@ -835,18 +839,43 @@ def prepend_dashboard_html(dash_path: Path, date_str: str, cutoff_label: str, ca
 
 
 def upload_catbox(jpg_path: Path) -> str:
+    hdrs = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"}
+    # Host 1: catbox.moe (permanent direct HTTPS URL)
     try:
         with open(jpg_path, "rb") as f:
             r = requests.post(
                 "https://catbox.moe/user/api.php",
                 data={"reqtype": "fileupload"},
                 files={"fileToUpload": (jpg_path.name, f, "image/jpeg")},
-                timeout=30,
+                headers=hdrs,
+                timeout=25,
             )
         if r.status_code == 200 and r.text.strip().startswith("https://files.catbox.moe/"):
-            return r.text.strip()
+            url = r.text.strip()
+            print(f"[MAP HOST] Uploaded to catbox.moe: {url}")
+            return url
+        print(f"[CATBOX WARN] status={r.status_code} body={r.text[:120]!r}")
     except Exception as exc:
         print(f"[CATBOX WARN] {exc}")
+
+    # Host 2 (Fallback): freeimage.host (never blocks GitHub Actions Azure IPs; permanent direct iili.io HTTPS URL)
+    try:
+        with open(jpg_path, "rb") as f:
+            r = requests.post(
+                "https://freeimage.host/api/1/upload",
+                data={"key": "6d207e02198a847aa98d0a2a901485a5", "format": "json"},
+                files={"source": (jpg_path.name, f, "image/jpeg")},
+                headers=hdrs,
+                timeout=30,
+            )
+        if r.status_code == 200:
+            url = r.json().get("image", {}).get("url", "").strip()
+            if url.startswith("https://"):
+                print(f"[MAP HOST] Uploaded to freeimage.host fallback: {url}")
+                return url
+        print(f"[FREEIMAGE WARN] status={r.status_code} body={r.text[:120]!r}")
+    except Exception as exc:
+        print(f"[FREEIMAGE WARN] {exc}")
     return ""
 
 
@@ -988,6 +1017,19 @@ def main():
     # Determine target dates (supports auto-backfill if any day was missed)
     target_env = os.environ.get("TARGET_DATE", "").strip()
     now_ict = datetime.now(ICT)
+
+    # STRICT 08:00 ICT CUTOFF GUARD: never run early (e.g. 02:53 ICT from misconfigured trigger timezone)
+    if not target_env and now_ict.hour < 8:
+        if now_ict.hour == 7 and now_ict.minute >= 50:
+            wait_sec = (8 * 60 - (now_ict.hour * 60 + now_ict.minute)) * 60 - now_ict.second + 30
+            if wait_sec > 0:
+                print(f"[GUARD] Now is {now_ict.strftime('%H:%M:%S ICT')}; waiting {wait_sec}s until 08:00:30 ICT cutoff completes...")
+                time.sleep(wait_sec)
+                now_ict = datetime.now(ICT)
+        else:
+            print(f"[GUARD] Current time {now_ict.strftime('%d-%m-%Y %H:%M ICT')} is before 08:00 ICT cutoff. Exiting cleanly to protect 24h window.")
+            return
+
     end_dt = datetime.strptime(target_env, "%d-%m-%Y").replace(tzinfo=ICT) if target_env else now_ict
 
     # Find latest daily sheet DD-MM-YYYY
