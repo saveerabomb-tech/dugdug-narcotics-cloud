@@ -1,11 +1,8 @@
 name: Daily Global Narcotics Intelligence (08:00 ICT)
 
 on:
-  schedule:
-    # Dual safety-net cron strictly AFTER 08:00 ICT cutoff (08:05 ICT + 08:25 ICT)
-    # Safe against duplicates: run_daily_pipeline.py checks if today's sheet already exists and exits cleanly.
-    - cron: '5 1 * * *'
-    - cron: '25 1 * * *'
+  # Triggered reliably at 08:00-09:00 ICT by Google Apps Script (workflow_dispatch)
+  # GitHub Free 'schedule: cron' is disabled because delayed cron slots can fire at 02:xx ICT.
   workflow_dispatch:
     inputs:
       target_date:
