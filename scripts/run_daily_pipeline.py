@@ -177,66 +177,108 @@ def fetch_rss_candidates(target_dt: datetime, when_days: int = 2):
     candidates = []
     seen_norm = set()
 
-    for feed_id, hl, gl, ceid, query in FEEDS:
+    sess = requests.Session()
+    sess.headers.update(
+        {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+            "Accept": "application/rss+xml, application/xml, text/xml;q=0.9, */*;q=0.8",
+            "Accept-Language": "en-US,en;q=0.9,th;q=0.8",
+        }
+    )
+
+    ok_feeds = 0
+    raw_entries = 0
+    status_counts = {}
+
+    def ingest_entries(feed_id: str, entries):
+        nonlocal raw_entries
+        for entry in entries:
+            raw_entries += 1
+            pub_raw = entry.get("published", "") or entry.get("updated", "")
+            if not pub_raw:
+                continue
+            try:
+                pub_dt = parsedate_to_datetime(pub_raw).astimezone(ICT)
+            except Exception:
+                continue
+            if pub_dt < cutoff_start or pub_dt > cutoff_end:
+                continue
+
+            raw_title = (entry.get("title") or "").strip()
+            clean_title = re.sub(r"\s+-\s+[^-]+$", "", raw_title)
+
+            if not SEIZE_RE.search(clean_title):
+                continue
+            if not DRUG_RE.search(clean_title):
+                continue
+            if BLACKLIST_RE.search(clean_title):
+                continue
+            if CANNABIS_RE.search(clean_title) and not DRUG_RE.search(clean_title):
+                continue
+
+            is_thai = feed_id.startswith("Thai-") or feed_id in ("Direct-Thairath", "Direct-ChiangRaiTimes") or bool(
+                re.search(r"(Thailand|Bangkok|Chiang Mai|Chiang Rai|Phuket|ไทย)", clean_title, re.IGNORECASE)
+            )
+            is_etom = bool(ETOM_RE.search(clean_title))
+            is_airport_sig = bool(AIRPORT_PORT_RE.search(clean_title) and AIR_SIG_RE.search(clean_title))
+            is_foreign_exec = bool(FOREIGN_EXEC_RE.search(clean_title))
+
+            if not (is_thai or is_etom or is_airport_sig or is_foreign_exec):
+                continue
+
+            norm = re.sub(r"[^a-z0-9\u0E00-\u0E7F\u4E00-\u9FFF]", "", clean_title.lower())[:45]
+            if norm in seen_norm:
+                continue
+            seen_norm.add(norm)
+
+            candidates.append(
+                {
+                    "feed": feed_id,
+                    "pubICT": pub_dt.strftime("%d-%m-%Y %H:%M"),
+                    "title": clean_title,
+                    "source": (entry.get("source", {}) or {}).get("title", feed_id),
+                    "rssLink": entry.get("link", ""),
+                }
+            )
+
+    for idx_f, (feed_id, hl, gl, ceid, query) in enumerate(FEEDS):
         q_enc = urllib.parse.quote(f"{query} {when_tag}")
         url = f"https://news.google.com/rss/search?q={q_enc}&hl={hl}&gl={gl}&ceid={ceid}"
         try:
-            resp = requests.get(url, timeout=12, headers={"User-Agent": "Mozilla/5.0"})
+            if idx_f > 0:
+                time.sleep(0.45)  # Polite pacing prevents Google News 429 burst blocks
+            resp = sess.get(url, timeout=10)
+            if resp.status_code in (429, 503):
+                time.sleep(3.0)
+                resp = sess.get(url, timeout=10)
+            status_counts[resp.status_code] = status_counts.get(resp.status_code, 0) + 1
             if resp.status_code != 200:
                 continue
+            ok_feeds += 1
             parsed = feedparser.parse(resp.text)
-            for entry in parsed.entries:
-                pub_raw = entry.get("published", "")
-                if not pub_raw:
-                    continue
-                try:
-                    pub_dt = parsedate_to_datetime(pub_raw).astimezone(ICT)
-                except Exception:
-                    continue
-                if pub_dt < cutoff_start or pub_dt > cutoff_end:
-                    continue
-
-                raw_title = (entry.get("title") or "").strip()
-                clean_title = re.sub(r"\s+-\s+[^-]+$", "", raw_title)
-
-                if not SEIZE_RE.search(clean_title):
-                    continue
-                if not DRUG_RE.search(clean_title):
-                    continue
-                if BLACKLIST_RE.search(clean_title):
-                    continue
-                if CANNABIS_RE.search(clean_title) and not DRUG_RE.search(clean_title):
-                    continue
-
-                is_thai = feed_id.startswith("Thai-") or bool(
-                    re.search(r"(Thailand|Bangkok|Chiang Mai|Chiang Rai|Phuket|ไทย)", clean_title, re.IGNORECASE)
-                )
-                is_etom = bool(ETOM_RE.search(clean_title))
-                is_airport_sig = bool(AIRPORT_PORT_RE.search(clean_title) and AIR_SIG_RE.search(clean_title))
-                is_foreign_exec = bool(FOREIGN_EXEC_RE.search(clean_title))
-
-                if not (is_thai or is_etom or is_airport_sig or is_foreign_exec):
-                    continue
-
-                norm = re.sub(r"[^a-z0-9\u0E00-\u0E7F\u4E00-\u9FFF]", "", clean_title.lower())[:45]
-                if norm in seen_norm:
-                    continue
-                seen_norm.add(norm)
-
-                candidates.append(
-                    {
-                        "feed": feed_id,
-                        "pubICT": pub_dt.strftime("%d-%m-%Y %H:%M"),
-                        "title": clean_title,
-                        "source": entry.get("source", {}).get("title", ""),
-                        "rssLink": entry.get("link", ""),
-                    }
-                )
+            ingest_entries(feed_id, parsed.entries)
         except Exception as exc:
             print(f"[RSS WARN] {feed_id}: {exc}")
 
+    # Direct publisher RSS fallback (never blocked by Google News rate limits)
+    if len(candidates) < 5:
+        direct_feeds = [
+            ("Direct-Thairath", "https://www.thairath.co.th/rss/news"),
+            ("Direct-ChiangRaiTimes", "https://www.chiangraitimes.com/feed/"),
+            ("Direct-MalayMail", "https://www.malaymail.com/feed/rss/malaysia"),
+            ("Direct-BBC", "https://feeds.bbci.co.uk/news/world/rss.xml"),
+        ]
+        for df_id, df_url in direct_feeds:
+            try:
+                r = sess.get(df_url, timeout=10)
+                if r.status_code == 200:
+                    ingest_entries(df_id, feedparser.parse(r.text).entries)
+            except Exception as exc:
+                print(f"[DIRECT RSS WARN] {df_id}: {exc}")
+
     print(
-        f"[RSS] {target_dt.strftime('%d-%m-%Y')} window=[{cutoff_start.strftime('%d-%m %H:%M')}..{cutoff_end.strftime('%d-%m %H:%M')} ICT] candidates={len(candidates)}"
+        f"[RSS] {target_dt.strftime('%d-%m-%Y')} window=[{cutoff_start.strftime('%d-%m %H:%M')}..{cutoff_end.strftime('%d-%m %H:%M')} ICT] "
+        f"ok_feeds={ok_feeds}/{len(FEEDS)} statuses={status_counts} raw_entries={raw_entries} candidates={len(candidates)}"
     )
     return candidates, cutoff_start, cutoff_end
 
@@ -1087,6 +1129,8 @@ def main():
         print(f"\n================ PROCESSING {date_str} ({cutoff_label}) ================")
 
         candidates, _, _ = fetch_rss_candidates(day_dt, when_days=max(2, (now_ict.date() - day_dt.date()).days + 2))
+        if not candidates:
+            raise RuntimeError(f"RSS sweeper returned 0 candidates for {date_str} (likely temporary Google News rate limit). Failing job so GitHub notifies instead of silent green.")
         cases = verify_and_extract_cases(date_str, cutoff_label, candidates, prev_links)
         if not cases:
             print(f"[WARN] No verified live cases found for {date_str}; skipping writes.")
