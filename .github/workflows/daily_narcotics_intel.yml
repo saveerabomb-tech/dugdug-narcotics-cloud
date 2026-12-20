@@ -43,4 +43,4 @@ jobs:
           TARGET_DATE: ${{ github.event.inputs.target_date }}
           DRY_RUN: ${{ github.event.inputs.dry_run }}
         run: |
-          python scripts/run_daily_pipeline.py
+          python -u scripts/run_daily_pipeline.py
