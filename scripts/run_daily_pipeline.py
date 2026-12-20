@@ -18,9 +18,13 @@ import json
 import math
 import os
 import re
+import socket
 import sys
 import time
 import urllib.parse
+
+# Prevent any third-party library (googlenewsdecoder, googleapiclient, urllib) from hanging forever
+socket.setdefaulttimeout(20)
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
