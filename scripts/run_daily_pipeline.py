@@ -416,7 +416,7 @@ RULES (STRICT):
 - For "candId", return the EXACT integer ID number from "[ID=...]" of the matching candidate line above (DO NOT invent or type URLs manually).
 - CRITICAL FOR MAP QUALITY:
   * "dest" MUST be in clear ENGLISH "City, Country" (e.g. "Durres Port, Albania", "Don Mueang, Bangkok, Thailand", "Auckland, New Zealand", "Costa Rica (Pacific)", "Hong Kong Int'l Airport") — NEVER Thai-only!
-  * "origin" MUST be in clear ENGLISH (e.g. "Ecuador", "Colombia", "Istanbul, Turkey", "Mexico", "Golden Triangle / Laos").
+  * "origin" MUST be the specific ENGLISH origin country/city if stated or strongly implied in the report (e.g. "Brazil", "Ecuador", "Colombia", "Istanbul, Turkey", "Mexico", "Golden Triangle / Laos") — NEVER write vague labels like "International Flight" or "Overseas".
   * "amount" MUST use English units (e.g. "1.4 tonnes", "2 tonnes", "148 kg", "3.3 kg").
   * "transport" MUST be a short ENGLISH concealment/mode label (e.g. "Fruit Container", "Commercial Air", "Pacific Vessel", "Border Vehicle").
   * "oCoord" and "dCoord" MUST be accurate [lon, lat] pairs where "oCoord" is the real trafficking origin/departure hub (DIFFERENT from "dCoord" for all international, maritime, airport, and border seizures so glowing route arcs appear on the world map!).
@@ -986,7 +986,18 @@ def send_line_broadcast(date_str: str, cutoff_label: str, cases: list, img_url: 
                             "color": "#F8FAFC",
                             "wrap": True,
                         },
-                        {"type": "text", "text": f"{c.get('drugLabel', c.get('drug', ''))} | {c.get('amount', '')}", "size": "xxs", "color": "#94A3B8", "wrap": True, "margin": "xs"},
+                        {
+                            "type": "text",
+                            "text": (
+                                f"{c.get('origin')} - {c.get('drugLabel', c.get('drug', ''))} | {c.get('amount', '')}"
+                                if c.get("origin") and str(c.get("origin")).strip().lower() not in ("", "ไม่ระบุ", "unknown", "n/a", "-")
+                                else f"{c.get('drugLabel', c.get('drug', ''))} | {c.get('amount', '')}"
+                            ),
+                            "size": "xxs",
+                            "color": "#94A3B8",
+                            "wrap": True,
+                            "margin": "xs",
+                        },
                     ],
                 }
             ],
