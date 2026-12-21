@@ -19,6 +19,7 @@ import math
 import os
 import re
 import socket
+import subprocess
 import sys
 import time
 import urllib.parse
@@ -912,43 +913,72 @@ def prepend_dashboard_html(dash_path: Path, date_str: str, cutoff_label: str, ca
 
 
 def upload_catbox(jpg_path: Path) -> str:
-    hdrs = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"}
-    # Host 1: catbox.moe (permanent direct HTTPS URL)
+    """Upload map JPEG using curl with hard --max-time wall-clock cap so it can NEVER hang the 25m job."""
+    ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+
+    # Host 1 (Primary): freeimage.host (permanent direct iili.io HTTPS URL, works reliably on GitHub Actions)
     try:
-        with open(jpg_path, "rb") as f:
-            r = requests.post(
+        res = subprocess.run(
+            [
+                "curl", "-4", "-sSL", "--connect-timeout", "10", "--max-time", "25",
+                "-A", ua,
+                "-F", "key=6d207e02198a847aa98d0a2a901485a5",
+                "-F", "format=json",
+                "-F", f"source=@{jpg_path}",
+                "https://freeimage.host/api/1/upload",
+            ],
+            capture_output=True, text=True, timeout=30,
+        )
+        if res.returncode == 0 and res.stdout.strip().startswith("{"):
+            url = json.loads(res.stdout).get("image", {}).get("url", "").strip()
+            if url.startswith("https://"):
+                print(f"[MAP HOST] Uploaded to freeimage.host: {url}")
+                return url
+        print(f"[FREEIMAGE WARN] rc={res.returncode} out={res.stdout[:120]!r} err={res.stderr[:120]!r}")
+    except Exception as exc:
+        print(f"[FREEIMAGE WARN] {exc}")
+
+    # Host 2 (Fallback): catbox.moe via curl (hard 20s cap)
+    try:
+        res = subprocess.run(
+            [
+                "curl", "-4", "-sSL", "--connect-timeout", "10", "--max-time", "20",
+                "-A", ua,
+                "-F", "reqtype=fileupload",
+                "-F", f"fileToUpload=@{jpg_path}",
                 "https://catbox.moe/user/api.php",
-                data={"reqtype": "fileupload"},
-                files={"fileToUpload": (jpg_path.name, f, "image/jpeg")},
-                headers=hdrs,
-                timeout=25,
-            )
-        if r.status_code == 200 and r.text.strip().startswith("https://files.catbox.moe/"):
-            url = r.text.strip()
-            print(f"[MAP HOST] Uploaded to catbox.moe: {url}")
-            return url
-        print(f"[CATBOX WARN] status={r.status_code} body={r.text[:120]!r}")
+            ],
+            capture_output=True, text=True, timeout=25,
+        )
+        out = res.stdout.strip()
+        if res.returncode == 0 and out.startswith("https://files.catbox.moe/"):
+            print(f"[MAP HOST] Uploaded to catbox.moe: {out}")
+            return out
+        print(f"[CATBOX WARN] rc={res.returncode} out={out[:120]!r}")
     except Exception as exc:
         print(f"[CATBOX WARN] {exc}")
 
-    # Host 2 (Fallback): freeimage.host (never blocks GitHub Actions Azure IPs; permanent direct iili.io HTTPS URL)
+    # Host 3 (Last-resort fallback): litterbox.catbox.moe (72h direct HTTPS URL so LINE broadcast still has the map)
     try:
-        with open(jpg_path, "rb") as f:
-            r = requests.post(
-                "https://freeimage.host/api/1/upload",
-                data={"key": "6d207e02198a847aa98d0a2a901485a5", "format": "json"},
-                files={"source": (jpg_path.name, f, "image/jpeg")},
-                headers=hdrs,
-                timeout=30,
-            )
-        if r.status_code == 200:
-            url = r.json().get("image", {}).get("url", "").strip()
-            if url.startswith("https://"):
-                print(f"[MAP HOST] Uploaded to freeimage.host fallback: {url}")
-                return url
-        print(f"[FREEIMAGE WARN] status={r.status_code} body={r.text[:120]!r}")
+        res = subprocess.run(
+            [
+                "curl", "-4", "-sSL", "--connect-timeout", "10", "--max-time", "20",
+                "-A", ua,
+                "-F", "reqtype=fileupload",
+                "-F", "time=72h",
+                "-F", f"fileToUpload=@{jpg_path}",
+                "https://litterbox.catbox.moe/resources/internals/api.php",
+            ],
+            capture_output=True, text=True, timeout=25,
+        )
+        out = res.stdout.strip()
+        if res.returncode == 0 and out.startswith("https://"):
+            print(f"[MAP HOST] Uploaded to litterbox fallback: {out}")
+            return out
+        print(f"[LITTERBOX WARN] rc={res.returncode} out={out[:120]!r}")
     except Exception as exc:
-        print(f"[FREEIMAGE WARN] {exc}")
+        print(f"[LITTERBOX WARN] {exc}")
+
     return ""
 
 
