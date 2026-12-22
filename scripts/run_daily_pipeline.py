@@ -18,6 +18,7 @@ import json
 import math
 import os
 import re
+import shutil
 import socket
 import subprocess
 import sys
@@ -85,16 +86,36 @@ def drive_download(service, folder_id: str, filename: str, dest: Path) -> bool:
     return True
 
 
-def drive_upload_or_update(service, folder_id: str, local_path: Path, mime_type: str):
+def drive_upload_or_update(service, folder_id: str, local_path: Path, mime_type: str) -> str:
     existing = drive_find_file(service, folder_id, local_path.name)
     media = MediaFileUpload(str(local_path), mimetype=mime_type, resumable=True)
     if existing:
         service.files().update(fileId=existing["id"], media_body=media).execute()
-        print(f"[DRIVE] Updated {local_path.name}")
+        print(f"[DRIVE] Updated {local_path.name} (id={existing['id']})")
+        return existing["id"]
     else:
         meta = {"name": local_path.name, "parents": [folder_id]}
-        service.files().create(body=meta, media_body=media, fields="id").execute()
-        print(f"[DRIVE] Created {local_path.name}")
+        created = service.files().create(body=meta, media_body=media, fields="id").execute()
+        print(f"[DRIVE] Created {local_path.name} (id={created['id']})")
+        return created["id"]
+
+
+def drive_host_latest_map(service, folder_id: str, map_jpg: Path, date_str: str) -> str:
+    """Update user-owned latest_daily_map.jpg in Google Drive and return Google's permanent CDN URL (0 THB, never blocks GitHub)."""
+    try:
+        latest_copy = WORK_DIR / "latest_daily_map.jpg"
+        shutil.copy2(map_jpg, latest_copy)
+        fid = drive_upload_or_update(service, folder_id, latest_copy, "image/jpeg")
+        try:
+            service.permissions().create(fileId=fid, body={"type": "anyone", "role": "reader"}).execute()
+        except Exception:
+            pass
+        cdn_url = f"https://lh3.googleusercontent.com/d/{fid}=w1920?v={date_str}"
+        print(f"[MAP HOST] Google Drive CDN ready: {cdn_url}")
+        return cdn_url
+    except Exception as exc:
+        print(f"[MAP HOST WARN] Google Drive CDN fallback failed: {exc}")
+        return ""
 
 
 # ==============================================================================
@@ -1192,7 +1213,12 @@ def main():
         db_obj["updatedAt"] = datetime.now(ICT).isoformat()
         db_path.write_text(json.dumps(db_obj, ensure_ascii=False, indent=2), encoding="utf-8")
 
-        img_url = upload_catbox(map_jpg)
+        img_url = ""
+        if not dry_run:
+            # Host 1 (Unblockable Google Infrastructure): update latest_daily_map.jpg on Google Drive CDN
+            img_url = drive_host_latest_map(service, folder_id, map_jpg, date_str)
+        if not img_url:
+            img_url = upload_catbox(map_jpg)
         if img_url:
             map_urls[date_str] = img_url
             map_urls_path.write_text(json.dumps(map_urls, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -1205,13 +1231,6 @@ def main():
             drive_upload_or_update(service, folder_id, dash_path, "text/html")
             drive_upload_or_update(service, folder_id, db_path, "application/json")
             drive_upload_or_update(service, folder_id, map_urls_path, "application/json")
-            # Note: Personal Google Drive Service Accounts can UPDATE existing user-owned files
-            # but cannot CREATE brand-new files (storageQuotaExceeded). Map JPEG is already hosted
-            # at img_url (saved in map_urls.json for LINE OA & Bot) and uploaded as GitHub Artifact.
-            try:
-                drive_upload_or_update(service, folder_id, map_jpg, "image/jpeg")
-            except Exception as exc:
-                print(f"[DRIVE WARN] Skipping new JPEG creation on personal Drive (hosted at {img_url}): {exc}")
             send_line_broadcast(date_str, cutoff_label, cases, img_url)
         else:
             print(f"[DRY_RUN] Skipped Drive upload & LINE broadcast for {date_str}")
