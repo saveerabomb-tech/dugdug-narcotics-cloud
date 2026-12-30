@@ -447,10 +447,17 @@ RULES (STRICT):
 """
 
     # Try v1beta first (supports newest Gemini 3.x / Flash-Lite + Google Search), then v1 fallback
+    from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
+
     resp = None
     last_err = None
+    # If RSS already yielded rich live candidates (>=8), try fast rss-only first to avoid wasting free-tier RPM on 429 search quota
+    search_modes = (False, True) if len(candidates) >= 8 else (True, False)
     for api_ver in ("v1beta", "v1"):
-        ver_client = genai.Client(api_key=api_key, http_options=types.HttpOptions(api_version=api_ver))
+        ver_client = genai.Client(
+            api_key=api_key,
+            http_options=types.HttpOptions(api_version=api_ver, timeout=90_000),
+        )
         discovered = []
         try:
             for m in ver_client.models.list():
@@ -477,12 +484,12 @@ RULES (STRICT):
             m for m in discovered if "flash" in m and m not in preferred
         ]
         if not model_queue:
-            model_queue = ["gemini-3.5-flash", "gemini-3.5-flash-lite"]
+            model_queue = ["gemini-3.5-flash", "gemini-2.5-flash", "gemini-2.5-flash-lite"]
 
         for model_name in model_queue[:6]:
-            for use_search in (True, False):
+            for use_search in search_modes:
+                mode_lbl = "with-search" if use_search else "rss-only"
                 try:
-                    mode_lbl = "with-search" if use_search else "rss-only"
                     print(f"[GEMINI:{api_ver}] Trying model={model_name} ({mode_lbl}) ...")
                     if use_search:
                         cfg = types.GenerateContentConfig(
@@ -496,13 +503,26 @@ RULES (STRICT):
                             temperature=0.1,
                         )
                         cur_prompt = prompt_rss_only
-                    resp = ver_client.models.generate_content(
+
+                    # Hard 120s wall-clock guard so a stalled Gemini server never hangs GitHub Actions for 25 minutes
+                    pool = ThreadPoolExecutor(max_workers=1)
+                    fut = pool.submit(
+                        ver_client.models.generate_content,
                         model=model_name,
                         contents=cur_prompt,
                         config=cfg,
                     )
+                    try:
+                        resp = fut.result(timeout=120)
+                    finally:
+                        pool.shutdown(wait=False, cancel_futures=True)
+
                     print(f"[GEMINI:{api_ver}] Model {model_name} ({mode_lbl}) succeeded.")
                     break
+                except FuturesTimeoutError:
+                    err_msg = f"Timed out after 120s waiting for {model_name} ({mode_lbl}); falling back to next model"
+                    print(f"[GEMINI:{api_ver} WARN] {err_msg}")
+                    last_err = TimeoutError(err_msg)
                 except Exception as exc:
                     print(f"[GEMINI:{api_ver} WARN] {model_name} ({mode_lbl}) failed: {exc}")
                     last_err = exc
@@ -1231,7 +1251,11 @@ def main():
             drive_upload_or_update(service, folder_id, dash_path, "text/html")
             drive_upload_or_update(service, folder_id, db_path, "application/json")
             drive_upload_or_update(service, folder_id, map_urls_path, "application/json")
-            send_line_broadcast(date_str, cutoff_label, cases, img_url)
+            try:
+                send_line_broadcast(date_str, cutoff_label, cases, img_url)
+            except Exception as line_err:
+                print(f"[LINE WARN] Broadcast skipped/failed (likely monthly free quota 300/300): {line_err}")
+                print("[LINE WARN] Excel, Dashboard, JSON, and latest_daily_map.jpg are already synced — LINE Rich Menu Reply API ('แผนที่ + ข่าววันนี้') works immediately.")
         else:
             print(f"[DRY_RUN] Skipped Drive upload & LINE broadcast for {date_str}")
 
