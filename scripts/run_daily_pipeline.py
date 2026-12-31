@@ -441,7 +441,7 @@ RULES (STRICT):
   * "origin" MUST be the specific ENGLISH origin country/city if stated or strongly implied in the report (e.g. "Brazil", "Ecuador", "Colombia", "Istanbul, Turkey", "Mexico", "Golden Triangle / Laos") — NEVER write vague labels like "International Flight" or "Overseas".
   * "amount" MUST use English units (e.g. "1.4 tonnes", "2 tonnes", "148 kg", "3.3 kg").
   * "transport" MUST be a short ENGLISH concealment/mode label (e.g. "Fruit Container", "Commercial Air", "Pacific Vessel", "Border Vehicle").
-  * "oCoord" and "dCoord" MUST be accurate [lon, lat] pairs where "oCoord" is the real trafficking origin/departure hub (DIFFERENT from "dCoord" for all international, maritime, airport, and border seizures so glowing route arcs appear on the world map!).
+  * "oCoord" and "dCoord" MUST be accurate [lon, lat] pairs. ONLY set "oCoord" different from "dCoord" when the news report EXPLICITLY names a specific origin country/city/region (e.g. Brazil, Colombia, Belgium, Malaysia, Nigeria, Golden Triangle). NEVER guess or invent "oCoord" — and NEVER default to Bangkok/Thailand [100.5, 13.75] unless Thailand is explicitly named in the article! If the origin is unknown, generic ("International Mail", "Overseas", "Unknown"), or domestic, you MUST set "oCoord" EQUAL to "dCoord" (single pin, no fake route arc).
 - Return ONLY a strict JSON array of objects with exact keys:
   "candId", "drug", "drugLabel", "amount", "kg", "pods", "arrests", "unit", "origin", "dest", "country" (specific Thai arresting country/city — NEVER "ต่างประเทศ" or "Overseas"), "method" (concise Thai smuggling/concealment method), "transportCat", "transport", "suspect", "agency", "notes" (prefixed with "[{date_str} | รอบ {cutoff_label}] "), "oCoord", "dCoord".
 """
@@ -572,6 +572,35 @@ RULES (STRICT):
         item["date"] = date_str
         item["drugs"] = item.get("drugs") or [item.get("drug", "Cocaine")]
         item["link"] = direct_link
+
+        # ANTI-HALLUCINATION GUARD: never allow fabricated origin coordinates (especially Bangkok/Thailand)
+        # when the news report does not explicitly state an origin country.
+        orig_l = str(item.get("origin", "")).strip().lower()
+        notes_l = str(item.get("notes", "")).strip().lower()
+        dest_l = str(item.get("dest", "")).strip().lower()
+        d_coord = item.get("dCoord")
+        o_coord = item.get("oCoord")
+        vague_origins = {
+            "", "unknown", "overseas", "international", "international mail",
+            "international flight", "international post", "international transit",
+            "domestic", "local", "regional", "n/a", "unspecified", "ไม่ระบุ", "ต่างประเทศ",
+        }
+        is_vague = (orig_l in vague_origins) or any(
+            v in orig_l for v in ("unknown", "overseas", "international mail", "international flight", "unspecified", "ไม่ระบุ")
+        )
+        if isinstance(d_coord, list) and len(d_coord) == 2:
+            if is_vague:
+                item["oCoord"] = list(d_coord)
+            elif isinstance(o_coord, list) and len(o_coord) == 2:
+                olon, olat = float(o_coord[0]), float(o_coord[1])
+                dlon, dlat = float(d_coord[0]), float(d_coord[1])
+                origin_is_thai_box = (97.0 <= olon <= 106.0) and (5.5 <= olat <= 21.0)
+                dest_is_thai_box = (97.0 <= dlon <= 106.0) and (5.5 <= dlat <= 21.0)
+                thai_mentioned = any(k in (orig_l + " " + notes_l) for k in ("thailand", "bangkok", "suvarnabhumi", "phuket", "chiang", "ไทย", "กรุงเทพ", "สุวรรณภูมิ"))
+                if origin_is_thai_box and (not dest_is_thai_box) and (not thai_mentioned):
+                    print(f"[GEO GUARD] Blocked hallucinated Thailand oCoord for '{item.get('origin')}' -> '{item.get('dest')}'")
+                    item["oCoord"] = list(d_coord)
+
         clean_cases.append(item)
 
     print(f"[GEMINI] Verified {len(clean_cases)} clean live cases for {date_str}")
