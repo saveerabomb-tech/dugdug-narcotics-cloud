@@ -453,6 +453,55 @@ RULES (STRICT):
     last_err = None
     # If RSS already yielded rich live candidates (>=8), try fast rss-only first to avoid wasting free-tier RPM on 429 search quota
     search_modes = (False, True) if len(candidates) >= 8 else (True, False)
+    def _parse_gemini_json_array(raw_txt: str) -> list:
+        txt = (raw_txt or "").strip()
+        txt = re.sub(r"^```(?:json)?\s*", "", txt)
+        txt = re.sub(r"\s*```$", "", txt)
+        m_arr = re.search(r"\[[\s\S]*\]", txt)
+        if not m_arr:
+            raise ValueError(f"No JSON array returned. Preview: {txt[:220]}")
+        arr_str = m_arr.group(0)
+        try:
+            res = json.loads(arr_str)
+            if isinstance(res, list):
+                return res
+        except json.JSONDecodeError:
+            pass
+
+        # Attempt 2: repair common LLM JSON mistakes (trailing commas, NaN/None/undefined, raw control chars)
+        repaired = re.sub(r",\s*([}\]])", r"\1", arr_str)
+        repaired = re.sub(r":\s*(?:NaN|undefined|None)\b", ": null", repaired)
+        repaired = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", " ", repaired)
+        try:
+            res = json.loads(repaired)
+            if isinstance(res, list):
+                print("[GEMINI] Auto-repaired minor malformed JSON from model.")
+                return res
+        except json.JSONDecodeError:
+            pass
+
+        # Attempt 3: salvage every valid {...} object inside the array
+        dec = json.JSONDecoder()
+        salvaged = []
+        idx = 0
+        n = len(repaired)
+        while idx < n:
+            brace = repaired.find("{", idx)
+            if brace == -1:
+                break
+            try:
+                obj, end_idx = dec.raw_decode(repaired, brace)
+                if isinstance(obj, dict):
+                    salvaged.append(obj)
+                idx = end_idx
+            except json.JSONDecodeError:
+                idx = brace + 1
+        if salvaged:
+            print(f"[GEMINI] Salvaged {len(salvaged)} valid JSON objects from malformed output.")
+            return salvaged
+        raise ValueError(f"Unparseable JSON array from model. Preview: {arr_str[:220]}")
+
+    parsed = None
     for api_ver in ("v1beta", "v1"):
         ver_client = genai.Client(
             api_key=api_key,
@@ -513,11 +562,13 @@ RULES (STRICT):
                         config=cfg,
                     )
                     try:
-                        resp = fut.result(timeout=120)
+                        cur_resp = fut.result(timeout=120)
                     finally:
                         pool.shutdown(wait=False, cancel_futures=True)
 
-                    print(f"[GEMINI:{api_ver}] Model {model_name} ({mode_lbl}) succeeded.")
+                    parsed = _parse_gemini_json_array(cur_resp.text or "")
+                    resp = cur_resp
+                    print(f"[GEMINI:{api_ver}] Model {model_name} ({mode_lbl}) succeeded ({len(parsed)} items).")
                     break
                 except FuturesTimeoutError:
                     err_msg = f"Timed out after 120s waiting for {model_name} ({mode_lbl}); falling back to next model"
@@ -526,22 +577,13 @@ RULES (STRICT):
                 except Exception as exc:
                     print(f"[GEMINI:{api_ver} WARN] {model_name} ({mode_lbl}) failed: {exc}")
                     last_err = exc
-            if resp is not None:
+            if parsed is not None:
                 break
-        if resp is not None:
+        if parsed is not None:
             break
-    if resp is None:
+    if parsed is None:
         raise RuntimeError(f"All Gemini models failed across v1beta & v1. Last error: {last_err}")
 
-    raw_text = (resp.text or "").strip()
-    raw_text = re.sub(r"^```(?:json)?\s*", "", raw_text)
-    raw_text = re.sub(r"\s*```$", "", raw_text)
-    m = re.search(r"\[[\s\S]*\]", raw_text)
-    if not m:
-        print(f"[GEMINI WARN] No JSON array returned. Preview: {raw_text[:300]}")
-        return []
-
-    parsed = json.loads(m.group(0))
     clean_cases = []
     seen_links = set(prev_links)
     for item in parsed:
